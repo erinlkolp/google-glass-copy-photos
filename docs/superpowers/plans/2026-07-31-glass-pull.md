@@ -626,6 +626,10 @@ case "${1:-}" in
         shift
         case "${1:-}" in
             command)   # command -v <tool>
+                # No longer used by gp_probe_hash_tool, which probes by running
+                # each candidate rather than by asking whether it exists. Kept
+                # because it costs nothing; do not reintroduce an existence-based
+                # probe on top of it.
                 shift 2
                 [[ "$hashtool" != none && "${1:-}" == "${hashtool%% *}" ]] || exit 1
                 printf '/system/bin/%s\n' "$1"
@@ -662,13 +666,19 @@ case "${1:-}" in
             sha1sum|md5sum|md5|busybox|toybox)
                 [[ "$hashtool" == none ]] && exit 127
                 tool="$1"; shift
-                if [[ "$tool" == busybox || "$tool" == toybox ]]; then tool="$1"; shift; fi
-                # Refuse any tool the configured device does not actually have.
+                invocation="$tool"
+                if [[ "$tool" == busybox || "$tool" == toybox ]]; then
+                    tool="$1"; shift
+                    invocation="$invocation $tool"
+                fi
+                # Refuse anything that is not EXACTLY the configured invocation.
                 # Without this the stub is MORE capable than the real hardware —
-                # it would answer an `adb shell sha1sum` call on a device whose
-                # only hasher is md5, masking a broken probe. The real device
-                # returns "not found".
-                [[ "$tool" == "${hashtool##* }" ]] || exit 127
+                # it would answer `adb shell sha1sum` on a device whose only
+                # hasher is md5, masking a broken probe. The real device returns
+                # "not found". Comparing the whole invocation rather than its
+                # last word also keeps a bare `md5sum` from answering on a
+                # device configured as busybox-only.
+                [[ "$invocation" == "$hashtool" ]] || exit 127
                 # Device `md5` prints the same shape as md5sum.
                 [[ "$tool" == md5 ]] && tool=md5sum
                 "$tool" "$(devpath "$1")" | awk '{print $1}'
@@ -792,6 +802,14 @@ assert_eq "md5" "$(gp_probe_hash_tool 2>/dev/null)" "finds md5, as on the real d
 printf 'sha1sum\n' > "$s/hashtool"
 assert_eq "sha1sum" "$(gp_probe_hash_tool 2>/dev/null)" "prefers sha1sum when present"
 
+# A wrapped tool. The candidate list tries "busybox sha1sum" BEFORE
+# "busybox md5sum", so an existence-based probe (`command -v busybox`) would
+# wrongly select sha1sum here — busybox exists, but this one has no sha1sum
+# applet. Execution-probing is what makes the probe agree with the later
+# invocation. This assertion is the regression test for that.
+printf 'busybox md5sum\n' > "$s/hashtool"
+assert_eq "busybox md5sum" "$(gp_probe_hash_tool 2>/dev/null)" "selects the busybox applet that actually works"
+
 printf 'none\n' > "$s/hashtool"
 assert_eq "" "$(gp_probe_hash_tool 2>/dev/null)" "reports nothing when device has no hash tool"
 gp_probe_hash_tool >/dev/null 2>&1; assert_nonzero $? "rc 1 when no hash tool"
@@ -858,10 +876,19 @@ gp_probe_camera_dir() {
     return 1
 }
 
+# Probes by RUNNING each candidate against a file known to exist, not by asking
+# `command -v`. Existence is the wrong question for wrapped tools: `command -v
+# busybox` succeeds whenever busybox is installed and says nothing about whether
+# it carries the sha1sum applet, so an existence probe would select
+# "busybox sha1sum" on a busybox that only has md5sum. Requiring the invocation
+# to actually emit a hash makes the probe agree with the later invocation by
+# construction. A hash is 32 hex chars (md5) or 40 (sha1).
 gp_probe_hash_tool() {
-    local tool
+    local tool out
     for tool in sha1sum md5sum md5 "busybox sha1sum" "busybox md5sum" "toybox sha1sum" "toybox md5sum"; do
-        if adb shell command -v "${tool%% *}" >/dev/null 2>&1; then
+        # shellcheck disable=SC2086  # $tool may be two words
+        out="$(adb shell $tool /system/build.prop 2>/dev/null | tr -d '\r' | awk '{print $1}')"
+        if [[ "$out" =~ ^[0-9a-fA-F]{32,}$ ]]; then
             printf '%s\n' "$tool"
             return 0
         fi

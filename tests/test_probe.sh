@@ -54,7 +54,12 @@ assert_eq "$today" "$(gp_remote_stat "$photo" 2>/dev/null | cut -f2)" "stat yiel
 touch "$s/no_stat"
 
 # A missing camera dir must fail loudly rather than silently pulling nothing.
+# This is the regression test for exit-status probing: adb shell does not
+# propagate exit codes, so a probe written as `if adb shell ls "$c"` accepts
+# every candidate and returns the first one unconditionally. The stub emulates
+# that non-propagation, so this assertion fails against such a probe.
 rm -rf "$s/fs/sdcard/DCIM"
 gp_probe_camera_dir >/dev/null 2>&1; assert_nonzero $? "rc 1 when no camera dir exists"
+assert_eq "" "$(gp_probe_camera_dir 2>/dev/null)" "prints nothing when no camera dir exists"
 
 gp_test_summary

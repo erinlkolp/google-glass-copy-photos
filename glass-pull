@@ -122,10 +122,18 @@ GP_STAT_MODE="ls"
 # not. The other branches are for portability, not decoration.
 
 gp_probe_camera_dir() {
-    local candidate
+    local candidate out
     # Camera first: 100ANDRO also exists on this device but is empty.
     for candidate in /sdcard/DCIM/Camera /sdcard/DCIM/100ANDRO /storage/emulated/0/DCIM/Camera; do
-        if adb shell ls "$candidate" >/dev/null 2>&1; then
+        # Decide by OUTPUT, not exit status: adb shell does not propagate exit
+        # codes here, so `if adb shell ls ...` would accept every candidate and
+        # always return the first. `ls -d` echoes the path back when it exists
+        # and prints "No such file or directory" when it does not, so an exact
+        # match against the candidate is an unambiguous test. Plain `ls` cannot
+        # be used: an existing-but-empty directory and a missing one both
+        # produce no stdout.
+        out="$(adb shell ls -d "$candidate" 2>&1 | tr -d '\r' | head -1)"
+        if [[ "$out" == "$candidate" ]]; then
             printf '%s\n' "$candidate"
             return 0
         fi

@@ -38,11 +38,23 @@ case "${1:-}" in
                 ;;
             ls)
                 shift
-                long=0
-                if [[ "${1:-}" == -l ]]; then long=1; shift; fi
+                long=0; dashd=0
+                while [[ "${1:-}" == -* ]]; do
+                    case "$1" in
+                        -l) long=1 ;;
+                        -d) dashd=1 ;;
+                    esac
+                    shift
+                done
                 d="$(devpath "$1")"
-                [[ -e "$d" ]] || { printf '%s: No such file or directory\n' "$1" >&2; exit 1; }
-                if [[ "$long" -eq 1 ]]; then
+                # NOTE the `exit 0`: adb shell does not propagate exit codes on
+                # the real device, so neither may the stub. A stub that returns
+                # nonzero here would let exit-status-based probes pass in tests
+                # and fail on hardware.
+                [[ -e "$d" ]] || { printf '%s: No such file or directory\n' "$1" >&2; exit 0; }
+                if [[ "$dashd" -eq 1 ]]; then
+                    printf '%s\n' "$1"
+                elif [[ "$long" -eq 1 ]]; then
                     if [[ -d "$d" ]]; then
                         for f in "$d"/*; do [[ -e "$f" ]] && emit_long "$f"; done
                     else

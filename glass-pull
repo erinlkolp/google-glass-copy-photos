@@ -225,22 +225,47 @@ gp_local_hash() {
 # the file over exec-out and hashing it here — a second USB read, but it keeps
 # verification cryptographic on a device with no hash utility. Never degrades to
 # a size comparison.
+# A candidate hash is acceptable only if it LOOKS like a hash and is not the
+# hash of nothing.
+#
+# Two failure modes this closes, both of which otherwise return rc 0 with a
+# plausible value:
+#   - An empty byte stream hashes perfectly happily. A read that silently
+#     returns zero bytes produces a valid-looking hash rather than an error, so
+#     a photo that was never actually copied can "verify" and authorise its own
+#     deletion.
+#   - Glass's legacy adb shell protocol multiplexes device stderr onto local
+#     stdout, so a local `2>/dev/null` does not suppress a device-side error
+#     line. Without a shape check that error text is returned as a "hash".
+#
+# This MUST guard both branches of gp_remote_hash. On this device `md5` exists,
+# so the device-tool branch is the only one that ever runs — a guard placed only
+# in the exec-out fallback protects nothing in production.
+gp_hash_is_valid() {
+    local h="$1" empty="$2"
+    [[ "$h" =~ ^[0-9a-fA-F]{32,}$ ]] || return 1
+    [[ "$h" != "$empty" ]] || return 1
+    return 0
+}
+
+# Consequence worth knowing: a genuinely zero-byte file on the device can never
+# verify, so it is never deleted and warns on every run. That is the correct
+# trade — refusing to delete something we cannot distinguish from a failed read.
 gp_remote_hash() {
-    local remote="$1" out
+    local remote="$1" out empty_hash
+    empty_hash="$(printf '' | "$GP_LOCAL_HASH" | awk '{print $1}')"
+
     if [[ -n "$GP_HASH_TOOL" ]]; then
         # shellcheck disable=SC2086  # GP_HASH_TOOL may be "busybox md5sum"
         out="$(adb shell $GP_HASH_TOOL "$remote" 2>/dev/null | tr -d '\r' | awk '{print $1}')"
-        if [[ -n "$out" ]]; then
+        if gp_hash_is_valid "$out" "$empty_hash"; then
             printf '%s\n' "$out"
             return 0
         fi
     fi
+
     out="$(adb exec-out cat "$remote" 2>/dev/null | "$GP_LOCAL_HASH" 2>/dev/null | awk '{print $1}')"
-    # An empty stream hashes perfectly happily, so a failed read would otherwise
-    # look like a valid result. Compare against the hash of nothing to catch it.
-    local empty_hash
-    empty_hash="$(printf '' | "$GP_LOCAL_HASH" | awk '{print $1}')"
-    if [[ -n "$out" && "$out" != "$empty_hash" ]]; then
+    if gp_hash_is_valid "$out" "$empty_hash"; then
         printf '%s\n' "$out"
         return 0
     fi

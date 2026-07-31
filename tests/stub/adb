@@ -78,6 +78,13 @@ case "${1:-}" in
                 stat -c "$fmt" "$(devpath "$1")"
                 ;;
             sha1sum|md5sum|md5|busybox|toybox)
+                if [[ -f "$stub/hash_garbage" ]]; then
+                    # Emulates Glass's legacy adb shell protocol multiplexing
+                    # device-side stderr onto local stdout: the caller's
+                    # 2>/dev/null cannot suppress this.
+                    printf '/system/bin/sh: %s: I/O error\n' "$1"
+                    exit 0
+                fi
                 [[ "$hashtool" == none ]] && exit 127
                 tool="$1"; shift
                 invocation="$tool"

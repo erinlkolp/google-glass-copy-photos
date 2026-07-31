@@ -1665,7 +1665,11 @@ mkdir -p ~/.local/bin
 ln -sf "$PWD/glass-pull" ~/.local/bin/glass-pull
 ```
 
-Requires `adb` on `PATH`. Confirm the device is visible and authorized:
+Requires `adb` on `PATH`, and **bash 4 or newer** — the script uses `${var,,}`
+case-folding, which bash 3.2 cannot parse. macOS ships bash 3.2 as `/bin/bash`;
+install a current bash via Homebrew if `bash --version` reports 3.x.
+
+Confirm the device is visible and authorized:
 
 ```bash
 adb devices          # want exactly one line in state `device`

@@ -59,6 +59,27 @@ gp_unique_path() {
     printf '%s/%s-%s%s\n' "$dir" "$stem" "$n" "$ext"
 }
 
+gp_index_path() {
+    printf '%s/pulled.tsv\n' "${GLASS_PULL_STATE:-$HOME/.local/state/glass-pull}"
+}
+
+# Lookup is by filename only. Hashing every remote file on every run to key on
+# content would defeat the point of an incremental sync.
+gp_index_has() {
+    local name="$1" idx
+    idx="$(gp_index_path)"
+    [[ -f "$idx" ]] || return 1
+    cut -f1 "$idx" | grep -Fxq -- "$name"
+}
+
+gp_index_add() {
+    local name="$1" size="$2" hash="$3" path="$4" idx
+    idx="$(gp_index_path)"
+    mkdir -p "$(dirname "$idx")"
+    printf '%s\t%s\t%s\t%s\t%s\n' \
+        "$name" "$size" "$hash" "$path" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$idx"
+}
+
 gp_main() {
     set -euo pipefail
     printf 'not implemented\n' >&2

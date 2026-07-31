@@ -58,8 +58,15 @@ assert_eq "0" "$(find "$GP_DEST_ROOT" -name 'IMG_20260731_013720.jpg' | wc -l)" 
 gp_stub_deleted "$s" "notes.txt"; assert_nonzero $? "non-media is not deleted"
 assert_missing "$GP_DEST_ROOT/unfiled/notes.txt" "non-media is not pulled"
 
-# --- staging never leaks into the destination ---
-assert_eq "0" "$(find "$GP_DEST_ROOT" -name '*.part' | wc -l)" "no partial files in destination"
+# --- the successful deletion actually removed the device file ---
+# gp_stub_deleted only proves `rm` was LOGGED. Assert the file is really gone,
+# or the positive case is weaker than every negative case beside it.
+assert_missing "$s/fs$cam/IMG_20260731_013601.jpg" "deleted file is really gone from the device"
+
+# --- only the verified files were filed; nothing partial landed ---
+# (The old '*.part' assertion here was vacuous: nothing in the implementation
+# ever creates a .part file, so it could not fail against any behaviour.)
+assert_eq "3" "$(find "$GP_DEST_ROOT" -type f | wc -l)" "exactly the three verified files were filed"
 
 # --- index reflects only successes ---
 gp_index_has "IMG_20260731_013601.jpg"; assert_ok      $? "success is indexed"
@@ -74,7 +81,12 @@ assert_exists "$GP_DEST_ROOT/2026/2026-07-31/IMG_20260731_013715.jpg" "rerun rec
 assert_eq "0" "$(grep -c 'pull .*IMG_20260731_013601.jpg' "$s/log")" "rerun does not re-pull an indexed file"
 
 # --- failed move into destination: must not delete ---
-# Skipped as root, which ignores directory permissions.
+# This is the ONLY test proving gate 4 blocks a deletion. It cannot work as
+# root, which ignores directory permissions — so rather than skipping silently
+# (which would let the suite print "0 failed" with gate 4 unproven), fail loudly.
+if [[ "$(id -u)" -eq 0 ]]; then
+    assert_ok 1 "gate 4 is unprovable as root — re-run the suite as a normal user"
+fi
 if [[ "$(id -u)" -ne 0 ]]; then
     gp_scenario_new >/dev/null
     s2="$GP_STUB_DIR"
@@ -91,6 +103,25 @@ if [[ "$(id -u)" -ne 0 ]]; then
     rm -rf "$s2"
 fi
 
+# --- truncated pull: the SIZE gate must catch it ---
+# This is the fixture that gives the size-mismatch branch coverage. Without it
+# nothing reaches that branch, and mutating it away leaves the suite green --
+# even though its comment calls it the defence against a link drop truncating
+# both the pull and the exec-out read at the same boundary.
+gp_scenario_new >/dev/null
+s5="$GP_STUB_DIR"
+GLASS_PULL_STATE="$s5/state"
+GP_DEST_ROOT="$s5/dest"
+GP_DELETE=1
+gp_scenario_add_photo "$s5" "IMG_20260803_090000.jpg" "twelve bytes here"
+printf 'IMG_20260803_090000.jpg\n' > "$s5/truncate_pull"
+gp_run >/dev/null 2>"$s5/err" || true
+assert_eq "1" "$(grep -c 'size mismatch.*IMG_20260803_090000' "$s5/err")" "truncated pull is refused by gate 2"
+gp_stub_deleted "$s5" "IMG_20260803_090000.jpg"; assert_nonzero $? "truncated pull is NOT deleted"
+assert_exists "$s5/fs$cam/IMG_20260803_090000.jpg" "truncated-pull file survives on device"
+assert_eq "0" "$(find "$GP_DEST_ROOT" -type f 2>/dev/null | wc -l)" "truncated file is never filed"
+rm -rf "$s5"
+
 # --- no remote size available: pulls and files, but refuses to delete ---
 # The hash alone cannot tell a complete read from a truncation that hit both the
 # pull and the exec-out channel at the same boundary. The size comparison is
@@ -106,6 +137,16 @@ gp_run >/dev/null 2>&1 || true
 assert_exists "$GP_DEST_ROOT/2026/2026-08-02/IMG_20260802_121212.jpg" "file with no remote size is still pulled and filed"
 gp_stub_deleted "$s4" "IMG_20260802_121212.jpg"; assert_nonzero $? "file with no remote size is NOT deleted"
 assert_exists "$s4/fs$cam/IMG_20260802_121212.jpg" "unsized file survives on device"
+
+# GP_SIZE_UNVERIFIED must be reset per file. It is a global mutated inside
+# gp_process_file, so without the reset it would stay 1 for the rest of the
+# process and silently suppress every later deletion. Restore the size source
+# and confirm the NEXT file is deleted normally.
+rm -f "$s4/no_size"
+gp_scenario_add_photo "$s4" "IMG_20260802_131313.jpg" "sized again"
+gp_run >/dev/null 2>&1 || true
+gp_stub_deleted "$s4" "IMG_20260802_131313.jpg"; assert_ok $? "GP_SIZE_UNVERIFIED is reset per file, so the next file deletes"
+assert_missing "$s4/fs$cam/IMG_20260802_131313.jpg" "the next file is really gone from the device"
 rm -rf "$s4"
 
 # --- no hash available anywhere: pulls but refuses to delete ---

@@ -37,7 +37,12 @@ gp_scenario_new() {
         # `set -e`. $$ still names the top-level script's PID even from
         # inside a subshell (unlike $BASHPID), so signal it directly to make
         # this a real hard stop instead of a silently-swallowed subshell exit.
-        kill -TERM "$$" 2>/dev/null
+        #
+        # KILL, not TERM: gp_run installs `trap ... EXIT INT TERM` and traps are
+        # shell-global, so after any gp_run call a TERM here would be CAUGHT and
+        # the script would carry on — degrading this hard stop to a warning in
+        # the one test file that actually deletes. KILL cannot be trapped.
+        kill -KILL "$$" 2>/dev/null
         exit 1
     fi
 

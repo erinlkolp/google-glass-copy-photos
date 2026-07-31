@@ -117,10 +117,18 @@ case "${1:-}" in
             printf 'adb: error: failed to stat remote object\n' >&2
             exit 1
         fi
+        if listed truncate_pull "$name"; then
+            # Pulls FEWER bytes than the device reports — a link drop
+            # mid-transfer. This is the fixture that exercises the size gate;
+            # without it the size-mismatch branch has no coverage at all.
+            head -c 3 "$(devpath "$src")" > "$dst"
+            exit 0
+        fi
         if listed corrupt_pull "$name"; then
-            # Same byte count as the real file: a corruption that also changes
-            # the length would be caught by the size gate before the hash gate
-            # ever ran, so the fixture would not actually exercise gate 3.
+            # Corrupt with the SAME byte count as the real file. Different-length
+            # corruption is caught by the size gate, which shadows the hash gate
+            # and leaves it untested — the tests must be able to prove gate 3
+            # blocks a deletion on its own.
             src_size="$(stat -c %s "$(devpath "$src")")"
             head -c "$src_size" /dev/zero | tr '\0' 'X' > "$dst"
             exit 0

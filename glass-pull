@@ -80,6 +80,40 @@ gp_index_add() {
         "$name" "$size" "$hash" "$path" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$idx"
 }
 
+gp_info() { printf 'glass-pull: %s\n' "$1" >&2; }
+gp_warn() { printf 'glass-pull: warning: %s\n' "$1" >&2; }
+gp_die()  { printf 'glass-pull: error: %s\n' "$1" >&2; return 1; }
+
+# Requires exactly one device in state `device`. Each failure mode gets its own
+# message so a stuck run is diagnosable without rerunning adb by hand.
+gp_preflight() {
+    local lines count state
+    lines="$(adb devices 2>/dev/null | tr -d '\r' | tail -n +2 | grep -v '^[[:space:]]*$' || true)"
+
+    if [[ -z "$lines" ]]; then
+        gp_die "no device attached. Plug in Glass over USB and check the cable carries data."
+        return 1
+    fi
+
+    count="$(printf '%s\n' "$lines" | wc -l)"
+    if [[ "$count" -gt 1 ]]; then
+        gp_die "more than one device attached; refusing to guess which one is Glass:"
+        printf '%s\n' "$lines" >&2
+        return 1
+    fi
+
+    state="$(printf '%s\n' "$lines" | awk '{print $2}')"
+    case "$state" in
+        device) return 0 ;;
+        unauthorized)
+            gp_die "device is unauthorized. Accept the USB debugging prompt on Glass."
+            return 1 ;;
+        *)
+            gp_die "device is in state '$state', expected 'device'."
+            return 1 ;;
+    esac
+}
+
 gp_main() {
     set -euo pipefail
     printf 'not implemented\n' >&2

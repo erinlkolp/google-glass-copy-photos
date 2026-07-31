@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Fake adb. Serves a scenario from $GP_STUB_DIR. Test-only.
+set -uo pipefail
+
+stub="${GP_STUB_DIR:?GP_STUB_DIR is not set}"
+printf '%s\n' "$*" >> "$stub/log"
+
+fsroot="$stub/fs"
+devpath() { printf '%s%s\n' "$fsroot" "$1"; }
+
+hashtool="$(cat "$stub/hashtool" 2>/dev/null || printf 'md5\n')"
+
+listed() {  # listed <scenario-file> <name>
+    [[ -f "$stub/$1" ]] && grep -Fxq -- "$2" "$stub/$1"
+}
+
+# Android toolbox `ls -l`: perms owner group size DATE TIME name.
+# Note the absence of a link-count column, unlike GNU ls.
+emit_long() {
+    local f="$1"
+    printf -- '-rw-rw-r-- root     sdcard_rw %8s %s %s\n' \
+        "$(stat -c %s "$f")" \
+        "$(date -d "@$(stat -c %Y "$f")" '+%Y-%m-%d %H:%M')" \
+        "$(basename "$f")"
+}
+
+case "${1:-}" in
+    devices)
+        cat "$stub/devices"
+        ;;
+    shell)
+        shift
+        case "${1:-}" in
+            command)   # command -v <tool>
+                shift 2
+                [[ "$hashtool" != none && "${1:-}" == "${hashtool%% *}" ]] || exit 1
+                printf '/system/bin/%s\n' "$1"
+                ;;
+            ls)
+                shift
+                long=0
+                if [[ "${1:-}" == -l ]]; then long=1; shift; fi
+                d="$(devpath "$1")"
+                [[ -e "$d" ]] || { printf '%s: No such file or directory\n' "$1" >&2; exit 1; }
+                if [[ "$long" -eq 1 ]]; then
+                    if [[ -d "$d" ]]; then
+                        for f in "$d"/*; do [[ -e "$f" ]] && emit_long "$f"; done
+                    else
+                        emit_long "$d"
+                    fi
+                else
+                    ls "$d"
+                fi
+                ;;
+            rm)
+                shift
+                rm -f "$(devpath "$1")"
+                ;;
+            stat)
+                # The real device has no stat; scenarios opt in by removing no_stat.
+                [[ -f "$stub/no_stat" ]] && {
+                    printf '/system/bin/sh: stat: not found\n' >&2; exit 127; }
+                shift
+                fmt=""
+                if [[ "${1:-}" == -c ]]; then shift; fmt="$1"; shift; fi
+                stat -c "$fmt" "$(devpath "$1")"
+                ;;
+            sha1sum|md5sum|md5|busybox|toybox)
+                [[ "$hashtool" == none ]] && exit 127
+                tool="$1"; shift
+                if [[ "$tool" == busybox || "$tool" == toybox ]]; then tool="$1"; shift; fi
+                # Device `md5` prints the same shape as md5sum.
+                [[ "$tool" == md5 ]] && tool=md5sum
+                "$tool" "$(devpath "$1")" | awk '{print $1}'
+                ;;
+            *) exit 127 ;;
+        esac
+        ;;
+    exec-out)
+        shift
+        [[ -f "$stub/no_execout" ]] && exit 1
+        [[ "${1:-}" == cat ]] || exit 127
+        shift
+        cat "$(devpath "$1")"
+        ;;
+    pull)
+        shift
+        src="$1"; dst="$2"; name="$(basename "$src")"
+        if listed fail_pull "$name"; then
+            printf 'adb: error: failed to stat remote object\n' >&2
+            exit 1
+        fi
+        if listed corrupt_pull "$name"; then
+            printf 'CORRUPTED' > "$dst"
+            exit 0
+        fi
+        cp "$(devpath "$src")" "$dst"
+        ;;
+    *) exit 127 ;;
+esac

@@ -468,6 +468,7 @@ The stub reads scenario state from `$GP_STUB_DIR`:
 | `corrupt_pull` | newline-separated basenames that pull with wrong content |
 | `no_execout` | if present, `adb exec-out` fails |
 | `hash_garbage` | if present, the hash branch emits device error text instead of a hash |
+| `no_size` | if present, `ls -l` emits nothing, simulating no usable size source |
 | `log` | appended with every invocation's arguments |
 
 The stub's `ls -l` emits **Android toolbox format**, which has no link-count column. Getting this wrong shifts every field by one and is the single most likely way for these tests to pass against a lie.
@@ -657,6 +658,11 @@ case "${1:-}" in
                 # nonzero here would let exit-status-based probes pass in tests
                 # and fail on hardware.
                 [[ -e "$d" ]] || { printf '%s: No such file or directory\n' "$1" >&2; exit 0; }
+                # Simulates a device with no usable size source, so the
+                # no-size-means-no-delete path can be tested.
+                if [[ "$long" -eq 1 && -f "$stub/no_size" ]]; then
+                    exit 0
+                fi
                 if [[ "$dashd" -eq 1 ]]; then
                     printf '%s\n' "$1"
                 elif [[ "$long" -eq 1 ]]; then
@@ -1157,9 +1163,14 @@ gp_local_hash() {
 # This MUST guard both branches of gp_remote_hash. On this device `md5` exists,
 # so the device-tool branch is the only one that ever runs — a guard placed only
 # in the exec-out fallback protects nothing in production.
+# NOTE the case normalisation. The shape check deliberately accepts A-F, so a
+# device tool emitting uppercase must not then slip past the empty comparison,
+# which is against lowercase coreutils output. Without folding both sides,
+# D41D8CD98F00B204E9800998ECF8427E passes as a valid hash — reinstating exactly
+# the hole this function exists to close.
 gp_hash_is_valid() {
-    local h="$1" empty="$2"
-    [[ "$h" =~ ^[0-9a-fA-F]{32,}$ ]] || return 1
+    local h="${1,,}" empty="${2,,}"
+    [[ "$h" =~ ^[0-9a-f]{32,}$ ]] || return 1
     [[ "$h" != "$empty" ]] || return 1
     return 0
 }
@@ -1307,6 +1318,23 @@ if [[ "$(id -u)" -ne 0 ]]; then
     rm -rf "$s2"
 fi
 
+# --- no remote size available: pulls and files, but refuses to delete ---
+# The hash alone cannot tell a complete read from a truncation that hit both the
+# pull and the exec-out channel at the same boundary. The size comparison is
+# what closes that, so losing it must cost deletion, not silently pass.
+gp_scenario_new >/dev/null
+s4="$GP_STUB_DIR"
+GLASS_PULL_STATE="$s4/state"
+GP_DEST_ROOT="$s4/dest"
+GP_DELETE=1
+touch "$s4/no_size"
+gp_scenario_add_photo "$s4" "IMG_20260802_121212.jpg" "sizeless"
+gp_run >/dev/null 2>&1 || true
+assert_exists "$GP_DEST_ROOT/2026/2026-08-02/IMG_20260802_121212.jpg" "file with no remote size is still pulled and filed"
+gp_stub_deleted "$s4" "IMG_20260802_121212.jpg"; assert_nonzero $? "file with no remote size is NOT deleted"
+assert_exists "$s4/fs$cam/IMG_20260802_121212.jpg" "unsized file survives on device"
+rm -rf "$s4"
+
 # --- no hash available anywhere: pulls but refuses to delete ---
 gp_scenario_new >/dev/null
 s3="$GP_STUB_DIR"
@@ -1338,6 +1366,16 @@ GP_CAMERA_DIR=""
 GP_STAGING=""
 GP_DELETE=1
 GP_DRY_RUN=0
+GP_SIZE_UNVERIFIED=0
+
+# gp_run must call gp_hash_setup and must NEVER assign GP_HASH_TOOL directly.
+# The empty-hash guard is only correct because gp_hash_setup sets GP_HASH_TOOL
+# and GP_LOCAL_HASH together; setting one alone would compare an md5 against a
+# sha1-of-nothing, which passes, resurrecting the hole gp_hash_is_valid closes.
+#
+# Note also what rc 0 from gp_remote_hash does and does not mean: it certifies
+# the hash is well-formed and not the hash of nothing. It does NOT by itself
+# certify that the bytes hashed are the whole file. Gate 2 carries that.
 
 # Runs one file through every gate. Returns 0 only if it came down intact and
 # landed in its final home. The device copy is removed at the very end and only
@@ -1347,6 +1385,7 @@ gp_process_file() {
     local name="$1"
     local remote="$GP_CAMERA_DIR/$name"
     local staged="$GP_STAGING/$name"
+    GP_SIZE_UNVERIFIED=0
 
     # Read size and mtime before anything else: the mtime is the date fallback,
     # and it is unavailable once the file is gone.
@@ -1362,12 +1401,20 @@ gp_process_file() {
         return 1
     fi
 
-    # Gate 2: size. Best-effort — a device with no usable size source still
-    # proceeds, because the hash gate below is strictly stronger. This is a cheap
-    # early-out, never a substitute.
+    # Gate 2: size. This is NOT merely a cheap early-out — it is what closes the
+    # truncation hole. `adb exec-out cat "$remote" | hash` discards every exit
+    # status, so a link drop mid-transfer hashes the prefix that arrived and
+    # yields a well-shaped, non-empty hash with rc 0. If the pull truncated at
+    # the same boundary, the two hashes agree and a partial photo would verify.
+    # Comparing the LOCAL size against the size the device reports is what
+    # detects that, so a run with no usable size source may pull but must never
+    # delete.
     local lsize
     lsize="$(stat -c %s "$staged" 2>/dev/null || printf '0\n')"
-    if [[ -n "$rsize" && "$rsize" != "$lsize" ]]; then
+    if [[ -z "$rsize" ]]; then
+        gp_warn "no remote size available; pulling but refusing to delete: $name"
+        GP_SIZE_UNVERIFIED=1
+    elif [[ "$rsize" != "$lsize" ]]; then
         gp_warn "size mismatch ($rsize vs $lsize), leaving on device: $name"
         rm -f "$staged"
         return 1
@@ -1403,8 +1450,10 @@ gp_process_file() {
 
     gp_index_add "$name" "$lsize" "$lhash" "$dest"
 
-    # All four gates passed. Only now may the device copy go.
-    if [[ "$GP_DELETE" -eq 1 ]]; then
+    # All four gates passed. Only now may the device copy go — and not even then
+    # if the size could not be corroborated, since the hash alone cannot
+    # distinguish a complete read from a truncation that hit both channels.
+    if [[ "$GP_DELETE" -eq 1 && "$GP_SIZE_UNVERIFIED" -eq 0 ]]; then
         adb shell rm "$remote" >/dev/null 2>&1
         # adb shell does not propagate exit codes, so `|| gp_warn` would never
         # fire. Confirm the deletion by looking for the file instead.

@@ -55,6 +55,9 @@ case "${1:-}" in
                 if [[ "$dashd" -eq 1 ]]; then
                     printf '%s\n' "$1"
                 elif [[ "$long" -eq 1 ]]; then
+                    # Scenarios opt in to simulating a device with no usable
+                    # size source (e.g. a locale where ls -l is unparsable).
+                    [[ -f "$stub/no_size" ]] && exit 0
                     if [[ -d "$d" ]]; then
                         for f in "$d"/*; do [[ -e "$f" ]] && emit_long "$f"; done
                     else

@@ -277,6 +277,158 @@ gp_remote_hash() {
     return 1
 }
 
+GP_DEST_ROOT="$HOME/Pictures/Glass"
+GP_CAMERA_DIR=""
+GP_STAGING=""
+GP_DELETE=1
+GP_DRY_RUN=0
+GP_SIZE_UNVERIFIED=0
+
+# gp_run must call gp_hash_setup and must NEVER assign GP_HASH_TOOL directly.
+# The empty-hash guard is only correct because gp_hash_setup sets GP_HASH_TOOL
+# and GP_LOCAL_HASH together; setting one alone would compare an md5 against a
+# sha1-of-nothing, which passes, resurrecting the hole gp_hash_is_valid closes.
+#
+# Note also what rc 0 from gp_remote_hash does and does not mean: it certifies
+# the hash is well-formed and not the hash of nothing. It does NOT by itself
+# certify that the bytes hashed are the whole file. Gate 2 carries that.
+
+# Runs one file through every gate. Returns 0 only if it came down intact and
+# landed in its final home. The device copy is removed at the very end and only
+# on that basis — no earlier step may authorize a deletion, and nothing carries
+# over from a previous run.
+gp_process_file() {
+    local name="$1"
+    local remote="$GP_CAMERA_DIR/$name"
+    local staged="$GP_STAGING/$name"
+    GP_SIZE_UNVERIFIED=0
+
+    # Read size and mtime before anything else: the mtime is the date fallback,
+    # and it is unavailable once the file is gone.
+    local rstat rsize rdate
+    rstat="$(gp_remote_stat "$remote" 2>/dev/null || true)"
+    rsize="$(cut -f1 <<< "$rstat")"
+    rdate="$(cut -f2 <<< "$rstat")"
+
+    # Gate 1: pull
+    if ! adb pull "$remote" "$staged" >/dev/null 2>&1; then
+        gp_warn "pull failed, leaving on device: $name"
+        rm -f "$staged"
+        return 1
+    fi
+
+    # Gate 2: size. This is NOT merely a cheap early-out — it is what closes the
+    # truncation hole. `adb exec-out cat "$remote" | hash` discards every exit
+    # status, so a link drop mid-transfer hashes the prefix that arrived and
+    # yields a well-shaped, non-empty hash with rc 0. If the pull truncated at
+    # the same boundary, the two hashes agree and a partial photo would verify.
+    # Comparing the LOCAL size against the size the device reports is what
+    # detects that, so a run with no usable size source may pull but must never
+    # delete.
+    local lsize
+    lsize="$(stat -c %s "$staged" 2>/dev/null || printf '0\n')"
+    if [[ -z "$rsize" ]]; then
+        gp_warn "no remote size available; pulling but refusing to delete: $name"
+        GP_SIZE_UNVERIFIED=1
+    elif [[ "$rsize" != "$lsize" ]]; then
+        gp_warn "size mismatch ($rsize vs $lsize), leaving on device: $name"
+        rm -f "$staged"
+        return 1
+    fi
+
+    # Gate 3: hash
+    local rhash lhash
+    if ! rhash="$(gp_remote_hash "$remote")"; then
+        gp_warn "cannot verify (no usable hash path), leaving on device: $name"
+        rm -f "$staged"
+        return 1
+    fi
+    lhash="$(gp_local_hash "$staged")"
+    if [[ "$rhash" != "$lhash" ]]; then
+        gp_warn "hash mismatch, leaving on device: $name"
+        rm -f "$staged"
+        return 1
+    fi
+
+    # Gate 4: file it. Date from the filename, then the device mtime, then
+    # unfiled/ — never a guess.
+    local date dest
+    date="$(gp_date_from_name "$name" || true)"
+    [[ -n "$date" ]] || date="$rdate"
+    dest="$(gp_dest_path "$GP_DEST_ROOT" "$date" "$name")"
+    mkdir -p "$(dirname "$dest")" 2>/dev/null || true
+    dest="$(gp_unique_path "$dest")"
+    if ! mv "$staged" "$dest" 2>/dev/null; then
+        gp_warn "could not move into place, leaving on device: $name"
+        rm -f "$staged"
+        return 1
+    fi
+
+    gp_index_add "$name" "$lsize" "$lhash" "$dest"
+
+    # All four gates passed. Only now may the device copy go — and not even then
+    # if the size could not be corroborated, since the hash alone cannot
+    # distinguish a complete read from a truncation that hit both channels.
+    if [[ "$GP_DELETE" -eq 1 && "$GP_SIZE_UNVERIFIED" -eq 0 ]]; then
+        adb shell rm "$remote" >/dev/null 2>&1
+        # adb shell does not propagate exit codes, so `|| gp_warn` would never
+        # fire. Confirm the deletion by looking for the file instead.
+        if gp_remote_stat "$remote" >/dev/null 2>&1; then
+            gp_warn "verified and filed, but could not delete from device: $name"
+        fi
+    fi
+    gp_info "$name -> $dest"
+    return 0
+}
+
+gp_run() {
+    gp_preflight || return 1
+    GP_CAMERA_DIR="$(gp_probe_camera_dir)" || return 1
+    gp_probe_stat_mode
+    gp_hash_setup
+
+    if [[ -z "$GP_HASH_TOOL" ]]; then
+        gp_warn "device has no hash utility; falling back to reading each file twice over USB."
+    fi
+
+    GP_STAGING="$(mktemp -d)"
+    # shellcheck disable=SC2064  # expand GP_STAGING now, not at trap time
+    trap "rm -rf '$GP_STAGING'" EXIT INT TERM
+
+    local names name failed=0 pulled=0 skipped=0
+    names="$(adb shell ls "$GP_CAMERA_DIR" 2>/dev/null | tr -d '\r')"
+
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        gp_is_media "$name" || continue
+        if gp_index_has "$name"; then
+            skipped=$((skipped + 1))
+            continue
+        fi
+        if [[ "$GP_DRY_RUN" -eq 1 ]]; then
+            local verb="pull"
+            [[ "$GP_DELETE" -eq 1 ]] && verb="pull and delete"
+            gp_info "would $verb: $name"
+            continue
+        fi
+        if gp_process_file "$name"; then
+            pulled=$((pulled + 1))
+        else
+            failed=$((failed + 1))
+        fi
+    done <<< "$names"
+
+    gp_info "$pulled pulled, $skipped already had, $failed failed"
+
+    # Clean up explicitly as well as via the trap. The trap is the safety net for
+    # an interrupted run; this keeps staging dirs from piling up when gp_run is
+    # called repeatedly in one shell, as the tests do.
+    rm -rf "$GP_STAGING"
+    GP_STAGING=""
+
+    [[ "$failed" -eq 0 ]]
+}
+
 gp_main() {
     set -euo pipefail
     printf 'not implemented\n' >&2

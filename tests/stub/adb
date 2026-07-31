@@ -69,6 +69,14 @@ case "${1:-}" in
                 [[ "$hashtool" == none ]] && exit 127
                 tool="$1"; shift
                 if [[ "$tool" == busybox || "$tool" == toybox ]]; then tool="$1"; shift; fi
+                # Refuse any hash tool other than the one the scenario says the
+                # device has. Without this gate the stub answers for
+                # sha1sum/md5sum/md5 interchangeably, which is more capable
+                # than the real device (only /system/bin/md5) and could mask a
+                # broken probe in later tasks. ${hashtool##* } takes the last
+                # word, so "busybox md5sum" gates on md5sum and "md5" gates on
+                # md5.
+                [[ "$tool" == "${hashtool##* }" ]] || exit 127
                 # Device `md5` prints the same shape as md5sum.
                 [[ "$tool" == md5 ]] && tool=md5sum
                 "$tool" "$(devpath "$1")" | awk '{print $1}'

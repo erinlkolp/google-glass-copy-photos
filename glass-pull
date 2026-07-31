@@ -241,9 +241,14 @@ gp_local_hash() {
 # This MUST guard both branches of gp_remote_hash. On this device `md5` exists,
 # so the device-tool branch is the only one that ever runs — a guard placed only
 # in the exec-out fallback protects nothing in production.
+# NOTE the case normalisation. The shape check deliberately accepts A-F, so a
+# device tool emitting uppercase must not then slip past the empty comparison,
+# which is against lowercase coreutils output. Without folding both sides,
+# D41D8CD98F00B204E9800998ECF8427E passes as a valid hash — reinstating exactly
+# the hole this function exists to close.
 gp_hash_is_valid() {
-    local h="$1" empty="$2"
-    [[ "$h" =~ ^[0-9a-fA-F]{32,}$ ]] || return 1
+    local h="${1,,}" empty="${2,,}"
+    [[ "$h" =~ ^[0-9a-f]{32,}$ ]] || return 1
     [[ "$h" != "$empty" ]] || return 1
     return 0
 }

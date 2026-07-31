@@ -208,6 +208,45 @@ gp_remote_stat() {
     printf '%s\t%s\n' "$size" "$date"
 }
 
+GP_HASH_TOOL=""
+GP_LOCAL_HASH="sha1sum"
+
+gp_hash_setup() {
+    GP_HASH_TOOL="$(gp_probe_hash_tool 2>/dev/null || true)"
+    GP_LOCAL_HASH="$(gp_local_hash_cmd "$GP_HASH_TOOL")"
+    return 0
+}
+
+gp_local_hash() {
+    "$GP_LOCAL_HASH" "$1" | awk '{print $1}'
+}
+
+# Prefers the device-side hasher (md5 on this device). Falls back to re-reading
+# the file over exec-out and hashing it here — a second USB read, but it keeps
+# verification cryptographic on a device with no hash utility. Never degrades to
+# a size comparison.
+gp_remote_hash() {
+    local remote="$1" out
+    if [[ -n "$GP_HASH_TOOL" ]]; then
+        # shellcheck disable=SC2086  # GP_HASH_TOOL may be "busybox md5sum"
+        out="$(adb shell $GP_HASH_TOOL "$remote" 2>/dev/null | tr -d '\r' | awk '{print $1}')"
+        if [[ -n "$out" ]]; then
+            printf '%s\n' "$out"
+            return 0
+        fi
+    fi
+    out="$(adb exec-out cat "$remote" 2>/dev/null | "$GP_LOCAL_HASH" 2>/dev/null | awk '{print $1}')"
+    # An empty stream hashes perfectly happily, so a failed read would otherwise
+    # look like a valid result. Compare against the hash of nothing to catch it.
+    local empty_hash
+    empty_hash="$(printf '' | "$GP_LOCAL_HASH" | awk '{print $1}')"
+    if [[ -n "$out" && "$out" != "$empty_hash" ]]; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    return 1
+}
+
 gp_main() {
     set -euo pipefail
     printf 'not implemented\n' >&2

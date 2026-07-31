@@ -71,7 +71,7 @@ gp_scenario_new() {
 
 # Adds a file to the fake device's camera directory.
 gp_scenario_add_photo() {
-    local dir="$1" name="$2" content="${3:-photo-$2}"
+    local dir="$1" name="$2" content="${3-photo-$2}"
     printf '%s' "$content" > "$dir/fs/sdcard/DCIM/Camera/$name"
 }
 

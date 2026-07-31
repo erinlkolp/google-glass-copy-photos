@@ -22,6 +22,8 @@
 - Every function is prefixed `gp_`.
 - Use `adb exec-out` for any data that must survive intact. `adb shell` performs CRLF translation and corrupts binary output.
 - Pipe every `adb shell` text result through `tr -d '\r'` before parsing.
+- **`adb shell` does not propagate exit codes on this device.** Verified 2026-07-31: `adb shell ls /nonexistent` returns 0, and `adb shell exit 42` returns 0. Never branch on the exit status of an `adb shell` command — decide by inspecting its output. This does NOT apply to `adb pull`, which is a file-sync operation and does return meaningful exit codes; the deletion gate depends on that. The test stub must emulate the non-propagation, or it is more capable than the hardware and will mask exactly this class of bug.
+- `adbd` on this device runs as **root** (`uid=0`). `/system` is mounted read-only, which is the only reason a stray write there fails. Never issue destructive `adb shell` commands against anything outside the camera directory.
 - Never overwrite an existing local file. Collisions get a numeric suffix.
 - A device file is deleted only when, **within the current run**: `adb pull` exited zero, the size gate passed, the hash gate passed, and the move into the final destination succeeded. No state from a previous run may authorize a deletion.
 - Verification never degrades to a size-only check. If no hash path is available, the run drops to no-delete mode and says so.
@@ -636,11 +638,23 @@ case "${1:-}" in
                 ;;
             ls)
                 shift
-                long=0
-                if [[ "${1:-}" == -l ]]; then long=1; shift; fi
+                long=0; dashd=0
+                while [[ "${1:-}" == -* ]]; do
+                    case "$1" in
+                        -l) long=1 ;;
+                        -d) dashd=1 ;;
+                    esac
+                    shift
+                done
                 d="$(devpath "$1")"
-                [[ -e "$d" ]] || { printf '%s: No such file or directory\n' "$1" >&2; exit 1; }
-                if [[ "$long" -eq 1 ]]; then
+                # NOTE the `exit 0`: adb shell does not propagate exit codes on
+                # the real device, so neither may the stub. A stub that returns
+                # nonzero here would let exit-status-based probes pass in tests
+                # and fail on hardware.
+                [[ -e "$d" ]] || { printf '%s: No such file or directory\n' "$1" >&2; exit 0; }
+                if [[ "$dashd" -eq 1 ]]; then
+                    printf '%s\n' "$1"
+                elif [[ "$long" -eq 1 ]]; then
                     if [[ -d "$d" ]]; then
                         for f in "$d"/*; do [[ -e "$f" ]] && emit_long "$f"; done
                     else
@@ -840,8 +854,13 @@ assert_eq "$today" "$(gp_remote_stat "$photo" 2>/dev/null | cut -f2)" "stat yiel
 touch "$s/no_stat"
 
 # A missing camera dir must fail loudly rather than silently pulling nothing.
+# This is the regression test for exit-status probing: adb shell does not
+# propagate exit codes, so a probe written as `if adb shell ls "$c"` accepts
+# every candidate and returns the first one unconditionally. The stub emulates
+# that non-propagation, so this assertion fails against such a probe.
 rm -rf "$s/fs/sdcard/DCIM"
 gp_probe_camera_dir >/dev/null 2>&1; assert_nonzero $? "rc 1 when no camera dir exists"
+assert_eq "" "$(gp_probe_camera_dir 2>/dev/null)" "prints nothing when no camera dir exists"
 
 gp_test_summary
 ```
@@ -864,10 +883,18 @@ GP_STAT_MODE="ls"
 # not. The other branches are for portability, not decoration.
 
 gp_probe_camera_dir() {
-    local candidate
+    local candidate out
     # Camera first: 100ANDRO also exists on this device but is empty.
     for candidate in /sdcard/DCIM/Camera /sdcard/DCIM/100ANDRO /storage/emulated/0/DCIM/Camera; do
-        if adb shell ls "$candidate" >/dev/null 2>&1; then
+        # Decide by OUTPUT, not exit status: adb shell does not propagate exit
+        # codes here, so `if adb shell ls ...` would accept every candidate and
+        # always return the first. `ls -d` echoes the path back when it exists
+        # and prints "No such file or directory" when it does not, so an exact
+        # match against the candidate is an unambiguous test. Plain `ls` cannot
+        # be used: an existing-but-empty directory and a missing one both
+        # produce no stdout.
+        out="$(adb shell ls -d "$candidate" 2>&1 | tr -d '\r' | head -1)"
+        if [[ "$out" == "$candidate" ]]; then
             printf '%s\n' "$candidate"
             return 0
         fi
@@ -1300,8 +1327,12 @@ gp_process_file() {
 
     # All four gates passed. Only now may the device copy go.
     if [[ "$GP_DELETE" -eq 1 ]]; then
-        adb shell rm "$remote" >/dev/null 2>&1 \
-            || gp_warn "verified and filed, but could not delete from device: $name"
+        adb shell rm "$remote" >/dev/null 2>&1
+        # adb shell does not propagate exit codes, so `|| gp_warn` would never
+        # fire. Confirm the deletion by looking for the file instead.
+        if gp_remote_stat "$remote" >/dev/null 2>&1; then
+            gp_warn "verified and filed, but could not delete from device: $name"
+        fi
     fi
     gp_info "$name -> $dest"
     return 0

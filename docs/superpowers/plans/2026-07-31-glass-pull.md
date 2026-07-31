@@ -35,7 +35,7 @@
   s="$GP_STUB_DIR"
   ```
 
-  `gp_scenario_new` also hard-exits if `adb` does not resolve into the stub directory. Never weaken or remove that guard.
+  `gp_scenario_new` guards itself twice: a `$BASH_SUBSHELL` check that fires before it does any work, and an adb-resolution backstop. The subshell check is the load-bearing one — a `command -v adb` test alone cannot catch this, because inside the subshell adb *does* resolve to the stub; the PATH simply never escapes. Note also that plain `exit` inside `$( )` terminates only the subshell, which is why the guard signals `$$`. Never weaken or remove either check.
 
 ---
 
@@ -486,6 +486,26 @@ Create `tests/scenario.sh`:
 #     s="$GP_STUB_DIR"
 gp_scenario_new() {
     local dir stubdir resolved
+
+    # Primary guard: detect being invoked inside a subshell BEFORE doing any
+    # work. $BASH_SUBSHELL is 0 at top level and >0 inside $( ), so this catches
+    # the failure mode reliably. A resolved-adb check alone is NOT sufficient:
+    # inside the subshell, `command -v adb` already sees the just-modified PATH
+    # and resolves "correctly", even though that PATH never escapes. The bug
+    # only surfaces a statement later, in the caller.
+    if [[ "$BASH_SUBSHELL" -gt 0 ]]; then
+        printf 'FATAL: gp_scenario_new was called inside a subshell (e.g. $( )).\n' >&2
+        printf 'Its export of GP_STUB_DIR/PATH would never reach the calling script,\n' >&2
+        printf 'so tests could silently fall through to the real adb and real Glass.\n' >&2
+        printf 'Call it as a plain statement: gp_scenario_new >/dev/null; s="$GP_STUB_DIR"\n' >&2
+        # `exit` alone only terminates the command-substitution subshell, which
+        # the caller would not notice without `set -e`. $$ still names the
+        # top-level script's PID from inside a subshell (unlike $BASHPID), so
+        # signal it directly to make this a real hard stop.
+        kill -TERM "$$" 2>/dev/null
+        exit 1
+    fi
+
     dir="$(mktemp -d)"
     mkdir -p "$dir/fs/sdcard/DCIM/Camera"
     mkdir -p "$dir/fs/sdcard/DCIM/100ANDRO"   # exists but empty, as on the real device
@@ -503,10 +523,9 @@ gp_scenario_new() {
     PATH="$stubdir:$PATH"
     export PATH
 
-    # Hard gate. If adb does not resolve into the stub directory, something has
-    # gone wrong with the PATH prepend and the next adb call would reach real
-    # hardware. Refuse to continue rather than run destructive tests against a
-    # real device. This is the guard that catches the subshell mistake above.
+    # Secondary gate: if adb does not resolve into the stub directory, the PATH
+    # prepend failed some other way and the next adb call would reach real
+    # hardware. Backstop to the subshell check above, not a replacement for it.
     resolved="$(command -v adb || true)"
     if [[ "$resolved" != "$stubdir/adb" ]]; then
         printf 'FATAL: adb resolves to [%s], expected [%s].\n' "$resolved" "$stubdir/adb" >&2

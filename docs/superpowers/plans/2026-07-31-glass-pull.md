@@ -1638,6 +1638,18 @@ assert_eq "/tmp/x" "$GP_DEST_ROOT" "--dest overrides destination"
 gp_parse_args --bogus >/dev/null 2>&1; assert_nonzero $? "unknown flag is rejected"
 gp_parse_args --dest  >/dev/null 2>&1; assert_nonzero $? "--dest without a value is rejected"
 
+# A following flag is not a directory. Without this check, --dest --dry-run
+# silently writes photos into a directory literally named "--dry-run".
+# NOTE: do not assert GP_DEST_ROOT is empty here — gp_parse_args re-applies the
+# ~/Pictures/Glass default on every call, so an empty check would pass for the
+# wrong reason. Assert the flag was not swallowed as a path instead.
+gp_parse_args --dest --dry-run >/dev/null 2>&1; assert_nonzero $? "--dest followed by a flag is rejected"
+if [[ "$GP_DEST_ROOT" == "--dry-run" ]]; then
+    assert_ok 1 "--dest did not consume the following flag as a directory"
+else
+    assert_ok 0 "--dest did not consume the following flag as a directory"
+fi
+
 assert_eq "1" "$(gp_usage | grep -c -- '--dry-run')" "usage documents --dry-run"
 
 # --dry-run must touch neither side.
@@ -1689,7 +1701,11 @@ gp_parse_args() {
             --dry-run)   GP_DRY_RUN=1; shift ;;
             --no-delete) GP_DELETE=0; shift ;;
             --dest)
-                [[ $# -ge 2 ]] || { gp_die "--dest requires a directory"; return 1; }
+                # Reject a following token that is itself a flag. Without this,
+                # `--dest --dry-run` silently sets the destination to the
+                # literal string "--dry-run" and scatters photos into a
+                # directory of that name.
+                [[ $# -ge 2 && "$2" != -* ]] || { gp_die "--dest requires a directory"; return 1; }
                 GP_DEST_ROOT="$2"; shift 2 ;;
             -h|--help)   gp_usage; return 2 ;;
             *)           gp_die "unknown option: $1"; gp_usage >&2; return 1 ;;
@@ -1780,6 +1796,25 @@ current run**:
 Fail any gate and the device copy stays put, the file is left out of the index,
 and the next run retries it. Nothing recorded in a previous run can authorize a
 deletion.
+
+**One case behaves differently, and it is worth knowing.** If the device cannot
+report a file's size at all — as opposed to reporting one that disagrees — the
+file is still pulled, hash-verified, and filed. It is safely on your disk. But it
+is *not* deleted, because the size comparison is the only thing that rules out a
+truncation which hit both the pull and the verification read at the same
+boundary. Since the local copy is good, the file **is** recorded in the index, so
+later runs skip it rather than fetching a second copy and filing it alongside the
+first as `-1`.
+
+The practical consequence: such a file warns once, then sits on the device
+quietly. To see what is still there:
+
+```bash
+adb shell ls /sdcard/DCIM/Camera
+```
+
+and to make the tool re-examine everything from scratch, reset the index as
+described under [Repeat runs](#repeat-runs).
 
 Two consequences worth knowing:
 

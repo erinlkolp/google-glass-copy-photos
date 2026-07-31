@@ -13,6 +13,52 @@ gp_is_media() {
     esac
 }
 
+# Extracts YYYY-MM-DD from the 8-digit date + 6-digit time embedded in Glass
+# filenames, e.g. IMG_20260731_013601.jpg. Unanchored on purpose: the device
+# uses an IMG_ prefix, but older tooling produced bare 20260731_013601_001.jpg.
+# Returns 1 when the name carries no valid date, so callers fall through to the
+# mtime and then to unfiled/ rather than inventing a date.
+gp_date_from_name() {
+    local name="$1"
+    [[ "$name" =~ ([0-9]{4})([0-9]{2})([0-9]{2})_[0-9]{6} ]] || return 1
+    local y="${BASH_REMATCH[1]}" m="${BASH_REMATCH[2]}" d="${BASH_REMATCH[3]}"
+    (( 10#$m >= 1 && 10#$m <= 12 )) || return 1
+    (( 10#$d >= 1 && 10#$d <= 31 )) || return 1
+    printf '%s-%s-%s\n' "$y" "$m" "$d"
+}
+
+gp_dest_path() {
+    local root="$1" date="$2" name="$3"
+    if [[ -z "$date" ]]; then
+        printf '%s/unfiled/%s\n' "$root" "$name"
+    else
+        printf '%s/%s/%s/%s\n' "$root" "${date%%-*}" "$date" "$name"
+    fi
+}
+
+# Never overwrite. Insert -1, -2, ... before the extension until free.
+gp_unique_path() {
+    local path="$1"
+    if [[ ! -e "$path" ]]; then
+        printf '%s\n' "$path"
+        return 0
+    fi
+    local dir base stem ext n=1
+    dir="$(dirname "$path")"
+    base="$(basename "$path")"
+    if [[ "$base" == *.* ]]; then
+        stem="${base%.*}"
+        ext=".${base##*.}"
+    else
+        stem="$base"
+        ext=""
+    fi
+    while [[ -e "$dir/$stem-$n$ext" ]]; do
+        n=$((n + 1))
+    done
+    printf '%s/%s-%s%s\n' "$dir" "$stem" "$n" "$ext"
+}
+
 gp_main() {
     set -euo pipefail
     printf 'not implemented\n' >&2

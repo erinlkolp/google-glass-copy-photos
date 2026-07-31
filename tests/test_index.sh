@@ -3,8 +3,10 @@ source "$(dirname "$0")/helpers.sh"
 GLASS_PULL_SOURCE_ONLY=1 source "$(dirname "$0")/../glass-pull"
 
 GLASS_PULL_STATE="$(mktemp -d)"
+GLASS_PULL_STATE_ORIGINAL="$GLASS_PULL_STATE"
 export GLASS_PULL_STATE
-trap 'rm -rf "$GLASS_PULL_STATE"' EXIT
+tmp_nested="$(mktemp -d)"
+trap 'rm -rf "$GLASS_PULL_STATE_ORIGINAL" "$tmp_nested"' EXIT
 
 assert_eq "$GLASS_PULL_STATE/pulled.tsv" "$(gp_index_path)" "index path honours GLASS_PULL_STATE"
 
@@ -28,8 +30,6 @@ assert_eq "/dest/2026/2026-07-31/a.jpg" "$(head -1 "$(gp_index_path)" | cut -f4)
 
 # Test case: state directory doesn't exist yet (coverage for mkdir -p)
 # This exercises the critical "first-ever run has no state dir" path.
-tmp_nested="$(mktemp -d)"
-trap 'rm -rf "$tmp_nested"' EXIT
 GLASS_PULL_STATE="$tmp_nested/nested/state"
 export GLASS_PULL_STATE
 

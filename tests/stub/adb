@@ -118,7 +118,11 @@ case "${1:-}" in
             exit 1
         fi
         if listed corrupt_pull "$name"; then
-            printf 'CORRUPTED' > "$dst"
+            # Same byte count as the real file: a corruption that also changes
+            # the length would be caught by the size gate before the hash gate
+            # ever ran, so the fixture would not actually exercise gate 3.
+            src_size="$(stat -c %s "$(devpath "$src")")"
+            head -c "$src_size" /dev/zero | tr '\0' 'X' > "$dst"
             exit 0
         fi
         cp "$(devpath "$src")" "$dst"

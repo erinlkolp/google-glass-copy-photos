@@ -24,7 +24,16 @@ gp_scenario_add_photo "$s" "notes.txt"               "not media"
 printf 'IMG_20260731_013715.jpg\n' > "$s/fail_pull"
 printf 'IMG_20260731_013720.jpg\n' > "$s/corrupt_pull"
 
-gp_run >/dev/null 2>&1 || true
+gp_run >/dev/null 2>"$s/run1.err" || true
+
+# --- each refusal must come from the gate it is meant to test ---
+# Without these, a fixture whose corruption also changes the file's length is
+# refused by the SIZE gate, the hash gate never runs, and mutating the hash gate
+# away leaves the suite green. Asserting WHICH gate fired is what keeps each
+# gate independently proven.
+assert_eq "1" "$(grep -c 'pull failed.*IMG_20260731_013715' "$s/run1.err")" "failed pull is refused by gate 1"
+assert_eq "1" "$(grep -c 'hash mismatch.*IMG_20260731_013720' "$s/run1.err")" "equal-length corruption is refused by gate 3"
+assert_eq "0" "$(grep -c 'size mismatch' "$s/run1.err")" "no file in this run was refused by the size gate"
 
 # --- clean files: filed by date and deleted ---
 assert_exists "$GP_DEST_ROOT/2026/2026-07-31/IMG_20260731_013601.jpg" "clean file is filed by date"

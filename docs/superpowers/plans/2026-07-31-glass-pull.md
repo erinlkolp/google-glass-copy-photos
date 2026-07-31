@@ -540,8 +540,12 @@ gp_scenario_new() {
 }
 
 # Adds a file to the fake device's camera directory.
+# NOTE `${3-...}`, not `${3:-...}`. The colon form substitutes the default on an
+# EMPTY argument as well as an unset one, so a deliberate zero-byte fixture
+# would silently become a 15-byte file — and the empty-hash guard test would
+# assert nothing.
 gp_scenario_add_photo() {
-    local dir="$1" name="$2" content="${3:-photo-$2}"
+    local dir="$1" name="$2" content="${3-photo-$2}"
     printf '%s' "$content" > "$dir/fs/sdcard/DCIM/Camera/$name"
 }
 

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# glass-pull — copy camera media off a Google Glass over adb.
+# See docs/superpowers/specs/2026-07-31-glass-pull-design.md
+#
+# NOTE: `set -euo pipefail` lives inside gp_main, not at file scope, so that
+# tests can source this file to get at the functions.
+
+gp_is_media() {
+    local name="${1,,}"
+    case "$name" in
+        *.jpg|*.jpeg|*.png|*.mp4|*.3gp) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+gp_main() {
+    set -euo pipefail
+    printf 'not implemented\n' >&2
+    return 1
+}
+
+if [[ -z "${GLASS_PULL_SOURCE_ONLY:-}" ]]; then
+    gp_main "$@"
+fi

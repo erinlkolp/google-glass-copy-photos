@@ -26,4 +26,19 @@ assert_eq "1234"     "$(head -1 "$(gp_index_path)" | cut -f2)" "column 2 is the 
 assert_eq "deadbeef" "$(head -1 "$(gp_index_path)" | cut -f3)" "column 3 is the hash"
 assert_eq "/dest/2026/2026-07-31/a.jpg" "$(head -1 "$(gp_index_path)" | cut -f4)" "column 4 is the path"
 
+# Test case: state directory doesn't exist yet (coverage for mkdir -p)
+# This exercises the critical "first-ever run has no state dir" path.
+tmp_nested="$(mktemp -d)"
+trap 'rm -rf "$tmp_nested"' EXIT
+GLASS_PULL_STATE="$tmp_nested/nested/state"
+export GLASS_PULL_STATE
+
+# Verify the nested path doesn't exist yet
+assert_missing "$(dirname "$(gp_index_path)")" "state dir does not exist before first add"
+
+# gp_index_add must create the state directory
+gp_index_add "c.jpg" 5678 "beef" "/dest/c.jpg"
+assert_exists "$(gp_index_path)" "index file created in non-existent state dir"
+assert_eq "c.jpg" "$(cut -f1 "$(gp_index_path)")" "row written to index in new state dir"
+
 gp_test_summary

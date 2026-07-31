@@ -453,7 +453,11 @@ gp_parse_args() {
             --dry-run)   GP_DRY_RUN=1; shift ;;
             --no-delete) GP_DELETE=0; shift ;;
             --dest)
-                [[ $# -ge 2 ]] || { gp_die "--dest requires a directory"; return 1; }
+                # Reject a following token that is itself a flag. Without this,
+                # `--dest --dry-run` silently sets the destination to the
+                # literal string "--dry-run" and scatters photos into a
+                # directory of that name.
+                [[ $# -ge 2 && "$2" != -* ]] || { gp_die "--dest requires a directory"; return 1; }
                 GP_DEST_ROOT="$2"; shift 2 ;;
             -h|--help)   gp_usage; return 2 ;;
             *)           gp_die "unknown option: $1"; gp_usage >&2; return 1 ;;

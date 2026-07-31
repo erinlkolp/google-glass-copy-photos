@@ -67,6 +67,25 @@ Fail any gate and the device copy stays put, the file is left out of the index,
 and the next run retries it. Nothing recorded in a previous run can authorize a
 deletion.
 
+**One case behaves differently, and it is worth knowing.** If the device cannot
+report a file's size at all — as opposed to reporting one that disagrees — the
+file is still pulled, hash-verified, and filed. It is safely on your disk. But it
+is *not* deleted, because the size comparison is the only thing that rules out a
+truncation which hit both the pull and the verification read at the same
+boundary. Since the local copy is good, the file **is** recorded in the index, so
+later runs skip it rather than fetching a second copy and filing it alongside the
+first as `-1`.
+
+The practical consequence: such a file warns once, then sits on the device
+quietly. To see what is still there:
+
+```bash
+adb shell ls /sdcard/DCIM/Camera
+```
+
+and to make the tool re-examine everything from scratch, reset the index as
+described under [Repeat runs](#repeat-runs).
+
 Two consequences worth knowing:
 
 - **Interrupting is safe.** Pull the USB cable mid-run, hit Ctrl-C — no data is

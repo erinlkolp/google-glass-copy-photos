@@ -429,10 +429,46 @@ gp_run() {
     [[ "$failed" -eq 0 ]]
 }
 
+gp_usage() {
+    cat <<'EOF'
+Usage: glass-pull [options]
+
+Copies photos and video off a Google Glass over adb, files them by date under
+~/Pictures/Glass, and deletes each device copy once the local copy is verified.
+
+Options:
+  --dry-run      Report what would be pulled and deleted; change nothing.
+  --no-delete    Pull and file, but leave the device untouched.
+  --dest DIR     Destination root (default: ~/Pictures/Glass).
+  -h, --help     Show this message.
+EOF
+}
+
+gp_parse_args() {
+    GP_DRY_RUN=0
+    GP_DELETE=1
+    GP_DEST_ROOT="${GP_DEST_ROOT:-$HOME/Pictures/Glass}"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run)   GP_DRY_RUN=1; shift ;;
+            --no-delete) GP_DELETE=0; shift ;;
+            --dest)
+                [[ $# -ge 2 ]] || { gp_die "--dest requires a directory"; return 1; }
+                GP_DEST_ROOT="$2"; shift 2 ;;
+            -h|--help)   gp_usage; return 2 ;;
+            *)           gp_die "unknown option: $1"; gp_usage >&2; return 1 ;;
+        esac
+    done
+    return 0
+}
+
 gp_main() {
     set -euo pipefail
-    printf 'not implemented\n' >&2
-    return 1
+    local rc=0
+    gp_parse_args "$@" || rc=$?
+    [[ "$rc" -eq 2 ]] && return 0
+    [[ "$rc" -eq 0 ]] || return "$rc"
+    gp_run
 }
 
 if [[ -z "${GLASS_PULL_SOURCE_ONLY:-}" ]]; then

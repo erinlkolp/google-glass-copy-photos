@@ -75,12 +75,44 @@ error message. No guessing which device is the Glass.
 
 ### Probe
 
-Resolves two things that must not be assumed on an unofficial AOSP 5.1.1 build:
+Resolves what must not be assumed on an unofficial AOSP 5.1.1 build:
 
 - **Camera directory.** `/sdcard/DCIM/Camera` is the expected location; the script
   confirms it exists and falls back to searching `/sdcard/DCIM` before giving up.
 - **Hash tool.** Tries `sha1sum`, `md5sum`, `md5`, then `busybox`/`toybox` variants.
-  Android 5.1.1's stock toolbox is thin here, so none of these is guaranteed.
+- **Size and mtime.** Tries `stat -c`, falling back to parsing `ls -l`.
+
+#### Measured on Erin's device, 2026-07-31
+
+Probed directly rather than assumed. These drive several decisions below:
+
+| Fact | Value |
+|---|---|
+| Device | `0123456789ABCDEF`, `model:Glass_1`, `product:aosp_glass_1` |
+| Camera dir | `/sdcard/DCIM/Camera` (9 photos). `/sdcard/DCIM/100ANDRO` also exists but is empty |
+| Filename convention | `IMG_20260731_013601.jpg` — **`IMG_` prefix, no trailing counter** |
+| Hash tools | **only `/system/bin/md5`.** No `sha1sum`, no `md5sum`, no `busybox`, no `toybox` |
+| `md5` output | `<hash>  <path>` — same shape as `md5sum` |
+| `stat` | **absent.** `/system/bin/sh: stat: not found` |
+| `ls -l` | `-rw-rw-r-- root sdcard_rw  645953 2026-07-31 01:36 IMG_20260731_013601.jpg` |
+| Free space | 12.5G of 12.7G on `/sdcard` |
+
+Three consequences:
+
+1. **The filename pattern is `IMG_YYYYMMDD_HHMMSS`, not the bare `YYYYMMDD_HHMMSS_NNN`
+   originally assumed here.** Date extraction therefore searches for an 8-digit date
+   followed by a 6-digit time *anywhere* in the name rather than anchoring at the start,
+   which handles both shapes.
+2. **`stat` does not exist, so size and mtime both come from parsing `ls -l`** — one
+   call yields both. Field 4 is the byte size, field 5 is an already-formatted
+   `YYYY-MM-DD` mtime, field 7 is the name. This makes the mtime date fallback cheap.
+3. **The device hash tool will be `md5`, paired with local `md5sum`.** The `exec-out`
+   fallback therefore stays cold on this device — no double read in the normal case.
+   It remains implemented, because it is what keeps the deletion gate honest if a future
+   ROM drops `md5` too.
+
+Space is not currently a pressure (12.5G free), so deletion here is about keeping the
+camera roll tidy rather than about capacity.
 
 ### Verification
 
@@ -101,8 +133,9 @@ since `adb shell` mangles binary output with CRLF translation.
 
 Date resolution, in order:
 
-1. Glass's `YYYYMMDD_HHMMSS_*` filename pattern
-2. the device file's mtime
+1. an 8-digit date + 6-digit time embedded anywhere in the filename, as in
+   `IMG_20260731_013601.jpg`, validated for plausible month and day
+2. the device file's mtime, read from `ls -l`
 3. `unfiled/` — never a guessed date
 
 A local name collision where the hash differs gets a numeric suffix. Existing files are

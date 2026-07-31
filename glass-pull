@@ -114,6 +114,92 @@ gp_preflight() {
     esac
 }
 
+GP_STAT_MODE="ls"
+
+# Nothing about an unofficial AOSP 5.1.1 userland is guaranteed, so the camera
+# directory, the hash tool, and even the presence of stat are all discovered.
+# Measured on this device 2026-07-31: only /system/bin/md5 exists, and stat does
+# not. The other branches are for portability, not decoration.
+
+gp_probe_camera_dir() {
+    local candidate
+    # Camera first: 100ANDRO also exists on this device but is empty.
+    for candidate in /sdcard/DCIM/Camera /sdcard/DCIM/100ANDRO /storage/emulated/0/DCIM/Camera; do
+        if adb shell ls "$candidate" >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    gp_die "could not find a camera directory on the device (tried /sdcard/DCIM/Camera and friends)."
+    return 1
+}
+
+# Probes by RUNNING each candidate against a file known to exist, not by asking
+# `command -v`. Existence is the wrong question for wrapped tools: `command -v
+# busybox` succeeds whenever busybox is installed and says nothing about whether
+# it carries the sha1sum applet, so an existence probe would select
+# "busybox sha1sum" on a busybox that only has md5sum. Requiring the invocation
+# to actually emit a hash makes the probe agree with the later invocation by
+# construction. A hash is 32 hex chars (md5) or 40 (sha1).
+gp_probe_hash_tool() {
+    local tool out
+    for tool in sha1sum md5sum md5 "busybox sha1sum" "busybox md5sum" "toybox sha1sum" "toybox md5sum"; do
+        # shellcheck disable=SC2086  # $tool may be two words
+        out="$(adb shell $tool /system/build.prop 2>/dev/null | tr -d '\r' | awk '{print $1}')"
+        if [[ "$out" =~ ^[0-9a-fA-F]{32,}$ ]]; then
+            printf '%s\n' "$tool"
+            return 0
+        fi
+    done
+    return 1
+}
+
+gp_local_hash_cmd() {
+    case "${1##* }" in
+        md5sum|md5) printf 'md5sum\n' ;;
+        *)          printf 'sha1sum\n' ;;
+    esac
+}
+
+# adb shell does not reliably propagate exit codes on this platform, so decide
+# by whether the output looks like a number rather than by return status.
+gp_probe_stat_mode() {
+    local out
+    out="$(adb shell stat -c %s /system/build.prop 2>/dev/null | tr -d '\r' | tr -dc '0-9')"
+    if [[ -n "$out" ]]; then
+        GP_STAT_MODE=stat
+    else
+        GP_STAT_MODE=ls
+    fi
+}
+
+# Prints "<size>\t<YYYY-MM-DD>". One call yields both because Android's ls -l
+# already carries both, and on this device it is the only source.
+gp_remote_stat() {
+    local remote="$1" size="" date="" line epoch
+
+    if [[ "$GP_STAT_MODE" == stat ]]; then
+        line="$(adb shell stat -c '%s %Y' "$remote" 2>/dev/null | tr -d '\r')"
+        size="$(awk '{print $1}' <<< "$line")"
+        epoch="$(awk '{print $2}' <<< "$line")"
+        if [[ "$epoch" =~ ^[0-9]+$ ]]; then
+            date="$(date -d "@$epoch" +%Y-%m-%d 2>/dev/null || true)"
+        fi
+    else
+        # -rw-rw-r-- root sdcard_rw  645953 2026-07-31 01:36 IMG_20260731_013601.jpg
+        #  1          2    3         4      5          6     7
+        # No link-count column, unlike GNU ls.
+        line="$(adb shell ls -l "$remote" 2>/dev/null | tr -d '\r' \
+                | grep -v '^total' | grep -v 'No such file' | head -1)"
+        size="$(awk '{print $4}' <<< "$line")"
+        date="$(awk '{print $5}' <<< "$line")"
+    fi
+
+    [[ "$size" =~ ^[0-9]+$ ]] || return 1
+    [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || date=""
+    printf '%s\t%s\n' "$size" "$date"
+}
+
 gp_main() {
     set -euo pipefail
     printf 'not implemented\n' >&2

@@ -663,6 +663,12 @@ case "${1:-}" in
                 [[ "$hashtool" == none ]] && exit 127
                 tool="$1"; shift
                 if [[ "$tool" == busybox || "$tool" == toybox ]]; then tool="$1"; shift; fi
+                # Refuse any tool the configured device does not actually have.
+                # Without this the stub is MORE capable than the real hardware —
+                # it would answer an `adb shell sha1sum` call on a device whose
+                # only hasher is md5, masking a broken probe. The real device
+                # returns "not found".
+                [[ "$tool" == "${hashtool##* }" ]] || exit 127
                 # Device `md5` prints the same shape as md5sum.
                 [[ "$tool" == md5 ]] && tool=md5sum
                 "$tool" "$(devpath "$1")" | awk '{print $1}'

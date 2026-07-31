@@ -467,6 +467,7 @@ The stub reads scenario state from `$GP_STUB_DIR`:
 | `fail_pull` | newline-separated basenames whose `adb pull` exits 1 |
 | `corrupt_pull` | newline-separated basenames that pull with wrong content |
 | `no_execout` | if present, `adb exec-out` fails |
+| `hash_garbage` | if present, the hash branch emits device error text instead of a hash |
 | `log` | appended with every invocation's arguments |
 
 The stub's `ls -l` emits **Android toolbox format**, which has no link-count column. Getting this wrong shifts every field by one and is the single most likely way for these tests to pass against a lie.
@@ -683,6 +684,13 @@ case "${1:-}" in
                 ;;
             sha1sum|md5sum|md5|busybox|toybox)
                 [[ "$hashtool" == none ]] && exit 127
+                # Emulate Glass's legacy shell protocol multiplexing device
+                # stderr onto local stdout: error text arrives where a hash was
+                # expected, and a local 2>/dev/null cannot suppress it.
+                if [[ -f "$stub/hash_garbage" ]]; then
+                    printf '/system/bin/sh: %s: I/O error\n' "$1"
+                    exit 0
+                fi
                 tool="$1"; shift
                 invocation="$tool"
                 if [[ "$tool" == busybox || "$tool" == toybox ]]; then
@@ -1046,20 +1054,50 @@ gp_remote_hash "$remote" >/dev/null 2>&1
 assert_nonzero $? "rc 1 when device hash and exec-out both unavailable"
 assert_eq "" "$(gp_remote_hash "$remote" 2>/dev/null)" "prints nothing when it cannot verify"
 
-# An empty read must not pass as a valid hash.
+# An empty read must not pass as a valid hash — FALLBACK path.
 gp_scenario_add_photo "$s" "empty.jpg" ""
 rm -f "$s/no_execout"
 gp_remote_hash /sdcard/DCIM/Camera/empty.jpg >/dev/null 2>&1
-assert_nonzero $? "hash of an empty read is rejected"
+assert_nonzero $? "hash of an empty read is rejected (fallback path)"
 
-# Differing content must produce differing hashes.
+# ...and on the DEVICE-TOOL path, which is the only branch that runs on real
+# hardware. A guard present only in the fallback protects nothing in production.
 printf 'md5\n' > "$s/hashtool"
 gp_hash_setup
-printf 'tampered' > "$local_copy"
+assert_eq "md5" "$GP_HASH_TOOL" "device tool selected for the device-path check"
+gp_remote_hash /sdcard/DCIM/Camera/empty.jpg >/dev/null 2>&1
+assert_nonzero $? "hash of an empty read is rejected (device-tool path)"
+assert_eq "" "$(gp_remote_hash /sdcard/DCIM/Camera/empty.jpg 2>/dev/null)" "device-tool path prints nothing for an empty read"
+
+# Garbage from the device must not be accepted as a hash. Glass's legacy adb
+# shell protocol multiplexes device stderr onto local stdout, so a local
+# 2>/dev/null does NOT suppress device-side error text — it arrives where the
+# hash was expected. Without a shape check it would be returned as a hash.
+touch "$s/hash_garbage"
+gp_remote_hash "$remote" >/dev/null 2>&1
+assert_nonzero $? "device error text is rejected, not returned as a hash"
+assert_eq "" "$(gp_remote_hash "$remote" 2>/dev/null)" "prints nothing when the device returns garbage"
+rm -f "$s/hash_garbage"
+
+# The device tool must actually be PREFERRED. Without this, deleting the device
+# branch entirely would go unnoticed and every photo would pay a second full USB
+# read through exec-out. The stub logs every invocation.
+: > "$s/log"
+gp_remote_hash "$remote" >/dev/null 2>&1
+assert_eq "0" "$(grep -c 'exec-out' "$s/log")" "device tool is preferred over exec-out"
+assert_nonzero "$(grep -c 'shell md5' "$s/log")" "device tool was actually invoked"
+
+# Differing content must produce differing hashes. Use an EQUAL-LENGTH tamper:
+# a differing-length one would also pass a mere size comparison, which is
+# exactly the degradation this whole gate exists to prevent.
+printf 'md5\n' > "$s/hashtool"
+gp_hash_setup
+printf 'hellx glass' > "$local_copy"   # same 11 bytes as "hello glass"
+assert_eq "11" "$(stat -c %s "$local_copy")" "tamper is the same length as the original"
 if [[ "$(gp_local_hash "$local_copy")" != "$(gp_remote_hash "$remote")" ]]; then
-    assert_ok 0 "mismatched content yields mismatched hashes"
+    assert_ok 0 "equal-length tamper yields mismatched hashes"
 else
-    assert_ok 1 "mismatched content yields mismatched hashes"
+    assert_ok 1 "equal-length tamper yields mismatched hashes"
 fi
 
 gp_test_summary
@@ -1092,22 +1130,47 @@ gp_local_hash() {
 # the file over exec-out and hashing it here — a second USB read, but it keeps
 # verification cryptographic on a device with no hash utility. Never degrades to
 # a size comparison.
+# A candidate hash is acceptable only if it LOOKS like a hash and is not the
+# hash of nothing.
+#
+# Two failure modes this closes, both of which otherwise return rc 0 with a
+# plausible value:
+#   - An empty byte stream hashes perfectly happily. A read that silently
+#     returns zero bytes produces a valid-looking hash rather than an error, so
+#     a photo that was never actually copied can "verify" and authorise its own
+#     deletion.
+#   - Glass's legacy adb shell protocol multiplexes device stderr onto local
+#     stdout, so a local `2>/dev/null` does not suppress a device-side error
+#     line. Without a shape check that error text is returned as a "hash".
+#
+# This MUST guard both branches of gp_remote_hash. On this device `md5` exists,
+# so the device-tool branch is the only one that ever runs — a guard placed only
+# in the exec-out fallback protects nothing in production.
+gp_hash_is_valid() {
+    local h="$1" empty="$2"
+    [[ "$h" =~ ^[0-9a-fA-F]{32,}$ ]] || return 1
+    [[ "$h" != "$empty" ]] || return 1
+    return 0
+}
+
+# Consequence worth knowing: a genuinely zero-byte file on the device can never
+# verify, so it is never deleted and warns on every run. That is the correct
+# trade — refusing to delete something we cannot distinguish from a failed read.
 gp_remote_hash() {
-    local remote="$1" out
+    local remote="$1" out empty_hash
+    empty_hash="$(printf '' | "$GP_LOCAL_HASH" | awk '{print $1}')"
+
     if [[ -n "$GP_HASH_TOOL" ]]; then
         # shellcheck disable=SC2086  # GP_HASH_TOOL may be "busybox md5sum"
         out="$(adb shell $GP_HASH_TOOL "$remote" 2>/dev/null | tr -d '\r' | awk '{print $1}')"
-        if [[ -n "$out" ]]; then
+        if gp_hash_is_valid "$out" "$empty_hash"; then
             printf '%s\n' "$out"
             return 0
         fi
     fi
+
     out="$(adb exec-out cat "$remote" 2>/dev/null | "$GP_LOCAL_HASH" 2>/dev/null | awk '{print $1}')"
-    # An empty stream hashes perfectly happily, so a failed read would otherwise
-    # look like a valid result. Compare against the hash of nothing to catch it.
-    local empty_hash
-    empty_hash="$(printf '' | "$GP_LOCAL_HASH" | awk '{print $1}')"
-    if [[ -n "$out" && "$out" != "$empty_hash" ]]; then
+    if gp_hash_is_valid "$out" "$empty_hash"; then
         printf '%s\n' "$out"
         return 0
     fi

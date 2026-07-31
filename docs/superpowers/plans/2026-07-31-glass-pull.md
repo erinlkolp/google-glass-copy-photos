@@ -1073,10 +1073,21 @@ assert_eq "" "$(gp_remote_hash /sdcard/DCIM/Camera/empty.jpg 2>/dev/null)" "devi
 # shell protocol multiplexes device stderr onto local stdout, so a local
 # 2>/dev/null does NOT suppress device-side error text — it arrives where the
 # hash was expected. Without a shape check it would be returned as a hash.
+# NOTE both markers. `hash_garbage` blinds only the device-tool branch, so with
+# exec-out still open gp_remote_hash correctly rejects the garbage and then
+# legitimately RECOVERS through the fallback, returning a valid hash with rc 0.
+# That recovery is desirable behaviour, not a failure — so to test the shape
+# check in isolation the fallback must also be closed. Asserting rc 1 with
+# exec-out available would be asserting against correct behaviour.
 touch "$s/hash_garbage"
+touch "$s/no_execout"
 gp_remote_hash "$remote" >/dev/null 2>&1
 assert_nonzero $? "device error text is rejected, not returned as a hash"
 assert_eq "" "$(gp_remote_hash "$remote" 2>/dev/null)" "prints nothing when the device returns garbage"
+
+# With the fallback open again, the same garbage must be rejected AND recovered.
+rm -f "$s/no_execout"
+assert_eq "$want" "$(gp_remote_hash "$remote" 2>/dev/null)" "garbage on the device path recovers via exec-out"
 rm -f "$s/hash_garbage"
 
 # The device tool must actually be PREFERRED. Without this, deleting the device

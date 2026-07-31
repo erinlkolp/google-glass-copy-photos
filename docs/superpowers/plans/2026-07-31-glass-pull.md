@@ -28,6 +28,14 @@
 - Media extensions, matched case-insensitively: `.jpg`, `.jpeg`, `.png`, `.mp4`, `.3gp`.
 - Index lookups key on **filename only**. Size and hash are recorded but not used to decide whether to skip — obtaining a remote hash for every file on every run would defeat the point of an incremental sync.
 - Default destination `~/Pictures/Glass`, overridable by `--dest`. Default state dir `~/.local/state/glass-pull`, overridable by the `GLASS_PULL_STATE` environment variable (tests rely on this).
+- **`gp_scenario_new` must be called as a plain statement, never as `s="$(gp_scenario_new)"`.** Command substitution runs it in a subshell, discarding its `export GP_STUB_DIR` and its `PATH` prepend — which leaves `adb` bound to the REAL adb and points the tests at REAL hardware. Task 7's tests delete files, so this failure mode destroys data while reporting a green suite. The correct idiom, used everywhere:
+
+  ```bash
+  gp_scenario_new >/dev/null
+  s="$GP_STUB_DIR"
+  ```
+
+  `gp_scenario_new` also hard-exits if `adb` does not resolve into the stub directory. Never weaken or remove that guard.
 
 ---
 
@@ -469,8 +477,15 @@ Create `tests/scenario.sh`:
 #!/usr/bin/env bash
 # Builds a fake-device scenario and puts the stub adb on PATH.
 
+# MUST be called as a plain statement, never as `s="$(gp_scenario_new)"`.
+# Command substitution runs the function in a SUBSHELL, so the export of
+# GP_STUB_DIR and the PATH prepend below would be discarded — leaving `adb` bound
+# to the REAL adb and the tests silently driving REAL hardware. Task 7's tests
+# delete files. Read GP_STUB_DIR after calling instead:
+#     gp_scenario_new
+#     s="$GP_STUB_DIR"
 gp_scenario_new() {
-    local dir
+    local dir stubdir resolved
     dir="$(mktemp -d)"
     mkdir -p "$dir/fs/sdcard/DCIM/Camera"
     mkdir -p "$dir/fs/sdcard/DCIM/100ANDRO"   # exists but empty, as on the real device
@@ -484,8 +499,21 @@ gp_scenario_new() {
 
     GP_STUB_DIR="$dir"
     export GP_STUB_DIR
-    PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/stub" && pwd):$PATH"
+    stubdir="$(cd "$(dirname "${BASH_SOURCE[0]}")/stub" && pwd)"
+    PATH="$stubdir:$PATH"
     export PATH
+
+    # Hard gate. If adb does not resolve into the stub directory, something has
+    # gone wrong with the PATH prepend and the next adb call would reach real
+    # hardware. Refuse to continue rather than run destructive tests against a
+    # real device. This is the guard that catches the subshell mistake above.
+    resolved="$(command -v adb || true)"
+    if [[ "$resolved" != "$stubdir/adb" ]]; then
+        printf 'FATAL: adb resolves to [%s], expected [%s].\n' "$resolved" "$stubdir/adb" >&2
+        printf 'Refusing to run tests that could reach real hardware.\n' >&2
+        printf 'Did you call gp_scenario_new inside $( )? It must be a plain statement.\n' >&2
+        exit 1
+    fi
 
     printf '%s\n' "$dir"
 }
@@ -511,7 +539,8 @@ source "$(dirname "$0")/helpers.sh"
 source "$(dirname "$0")/scenario.sh"
 GLASS_PULL_SOURCE_ONLY=1 source "$(dirname "$0")/../glass-pull"
 
-s="$(gp_scenario_new)"
+gp_scenario_new >/dev/null
+s="$GP_STUB_DIR"
 trap 'rm -rf "$s"' EXIT
 
 gp_preflight 2>/dev/null; assert_ok $? "one authorized device passes"
@@ -725,7 +754,8 @@ source "$(dirname "$0")/helpers.sh"
 source "$(dirname "$0")/scenario.sh"
 GLASS_PULL_SOURCE_ONLY=1 source "$(dirname "$0")/../glass-pull"
 
-s="$(gp_scenario_new)"
+gp_scenario_new >/dev/null
+s="$GP_STUB_DIR"
 trap 'rm -rf "$s"' EXIT
 
 # Camera must resolve to Camera, not the empty 100ANDRO that also exists.
@@ -901,7 +931,8 @@ source "$(dirname "$0")/helpers.sh"
 source "$(dirname "$0")/scenario.sh"
 GLASS_PULL_SOURCE_ONLY=1 source "$(dirname "$0")/../glass-pull"
 
-s="$(gp_scenario_new)"
+gp_scenario_new >/dev/null
+s="$GP_STUB_DIR"
 trap 'rm -rf "$s"' EXIT
 
 gp_scenario_add_photo "$s" "IMG_20260731_013601.jpg" "hello glass"
@@ -1040,7 +1071,8 @@ source "$(dirname "$0")/helpers.sh"
 source "$(dirname "$0")/scenario.sh"
 GLASS_PULL_SOURCE_ONLY=1 source "$(dirname "$0")/../glass-pull"
 
-s="$(gp_scenario_new)"
+gp_scenario_new >/dev/null
+s="$GP_STUB_DIR"
 GLASS_PULL_STATE="$s/state"; export GLASS_PULL_STATE
 trap 'rm -rf "$s"' EXIT
 
@@ -1103,7 +1135,8 @@ assert_eq "0" "$(grep -c 'pull .*IMG_20260731_013601.jpg' "$s/log")" "rerun does
 # --- failed move into destination: must not delete ---
 # Skipped as root, which ignores directory permissions.
 if [[ "$(id -u)" -ne 0 ]]; then
-    s2="$(gp_scenario_new)"
+    gp_scenario_new >/dev/null
+    s2="$GP_STUB_DIR"
     GLASS_PULL_STATE="$s2/state"
     GP_DEST_ROOT="$s2/dest"
     gp_scenario_add_photo "$s2" "IMG_20260801_101010.jpg" "unmovable"
@@ -1118,7 +1151,8 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 
 # --- no hash available anywhere: pulls but refuses to delete ---
-s3="$(gp_scenario_new)"
+gp_scenario_new >/dev/null
+s3="$GP_STUB_DIR"
 GLASS_PULL_STATE="$s3/state"
 GP_DEST_ROOT="$s3/dest"
 printf 'none\n' > "$s3/hashtool"
@@ -1329,7 +1363,8 @@ gp_parse_args --dest  >/dev/null 2>&1; assert_nonzero $? "--dest without a value
 assert_eq "1" "$(gp_usage | grep -c -- '--dry-run')" "usage documents --dry-run"
 
 # --dry-run must touch neither side.
-s="$(gp_scenario_new)"
+gp_scenario_new >/dev/null
+s="$GP_STUB_DIR"
 GLASS_PULL_STATE="$s/state"; export GLASS_PULL_STATE
 trap 'rm -rf "$s"' EXIT
 GP_DEST_ROOT="$s/dest"; GP_DRY_RUN=1; GP_DELETE=1
@@ -1395,17 +1430,23 @@ gp_main() {
 }
 ```
 
-Create `README.md`:
+Create `README.md`. This is the project's front door — write it in full, do not
+abbreviate:
 
 ````markdown
 # glass-pull
 
-Copies photos and video off a Google Glass (community AOSP 5.1.1) over adb.
+Copies photos and video off a Google Glass onto a Linux box over adb, files them
+by date, and removes each device copy once the local copy is proven identical.
 
-Files land in `~/Pictures/Glass/YYYY/YYYY-MM-DD/`. Each device copy is deleted
-only after the local copy is verified by hash — see
-[the design doc](docs/superpowers/specs/2026-07-31-glass-pull-design.md) for the
-full deletion gate.
+Built for a Glass running the community AOSP 5.1.1 build, where Google Photos
+backup is unavailable (no GApps) and MTP is too unreliable to trust.
+
+## Why adb and not MTP
+
+Glass's MTP stack does not enumerate `DCIM` dependably, and gvfs adds a layer that
+fails in ways that are hard to diagnose. adb is already the working interface to
+this device, so that is what this uses.
 
 ## Install
 
@@ -1414,24 +1455,97 @@ mkdir -p ~/.local/bin
 ln -sf "$PWD/glass-pull" ~/.local/bin/glass-pull
 ```
 
-Requires `adb` on `PATH`.
+Requires `adb` on `PATH`. Confirm the device is visible and authorized:
+
+```bash
+adb devices          # want exactly one line in state `device`
+```
 
 ## Use
 
 ```bash
-glass-pull --dry-run     # see what it would do
-glass-pull               # pull, file, and delete verified copies
-glass-pull --no-delete   # pull and file only
+glass-pull --dry-run     # list what would be pulled and deleted; change nothing
+glass-pull               # pull, file, then delete the verified device copies
+glass-pull --no-delete   # pull and file only, leave the device untouched
+glass-pull --dest DIR    # write somewhere other than ~/Pictures/Glass
 ```
 
-Safe to interrupt. Anything that did not fully verify stays on the device and is
-retried next run.
+Start with `--dry-run`. It is the only mode that touches nothing on either side.
 
-## Notes on this device
+### Where files land
 
-Probed 2026-07-31. The ROM ships only `/system/bin/md5` — no `sha1sum`,
-`md5sum`, `busybox`, or `toybox` — and has no `stat`, so file size and mtime come
-from parsing Android's `ls -l`. Photos are named `IMG_YYYYMMDD_HHMMSS.jpg`.
+```
+~/Pictures/Glass/2026/2026-07-31/IMG_20260731_013601.jpg
+~/Pictures/Glass/unfiled/SOMEFILE.jpg      # date could not be determined
+```
+
+The date comes from the filename (`IMG_YYYYMMDD_HHMMSS.jpg`), falling back to the
+file's mtime on the device. If neither is usable the file goes to `unfiled/`
+rather than being filed under a guess. Existing files are never overwritten — a
+collision gets a `-1`, `-2` suffix before the extension.
+
+## How deletion is made safe
+
+Deleting from the device is the one irreversible thing this tool does, so it is
+gated. A device file is removed only when **all four** of these held **during the
+current run**:
+
+1. `adb pull` exited zero
+2. the local size matched the size reported by the device
+3. the local hash matched the device's hash
+4. the file moved successfully into its final path under the destination
+
+Fail any gate and the device copy stays put, the file is left out of the index,
+and the next run retries it. Nothing recorded in a previous run can authorize a
+deletion.
+
+Two consequences worth knowing:
+
+- **Interrupting is safe.** Pull the USB cable mid-run, hit Ctrl-C — no data is
+  lost and there is nothing to clean up. Just run it again.
+- **Verification never weakens.** If the device turns out to have no hash utility,
+  the script re-reads each file over `adb exec-out` and hashes it locally rather
+  than falling back to comparing sizes. If even that is unavailable it pulls
+  normally but refuses to delete anything, and says so.
+
+## Repeat runs
+
+A run records each successfully filed file in `~/.local/state/glass-pull/pulled.tsv`
+(name, size, hash, local path, timestamp). Files already listed there are skipped,
+so running it repeatedly is cheap and safe.
+
+To make the tool forget everything and re-pull from scratch:
+
+```bash
+rm -rf ~/.local/state/glass-pull
+```
+
+Set `GLASS_PULL_STATE` to relocate that file.
+
+## Notes on this particular device
+
+Probed 2026-07-31 rather than assumed — an unofficial ROM guarantees nothing:
+
+| | |
+|---|---|
+| Camera directory | `/sdcard/DCIM/Camera` (`/sdcard/DCIM/100ANDRO` also exists, empty) |
+| Filenames | `IMG_20260731_013601.jpg` |
+| Hash tools | only `/system/bin/md5` — no `sha1sum`, `md5sum`, `busybox`, `toybox` |
+| `stat` | absent, so size and mtime are parsed out of `ls -l` |
+
+Android's `ls -l` has no link-count column, unlike GNU `ls`, so field 4 is the size
+and field 5 is the date. The test stub reproduces that shape exactly; if it drifts
+to GNU format the parsing tests would pass against a lie.
+
+## Troubleshooting
+
+| Symptom | Cause |
+|---|---|
+| `no device attached` | Cable is charge-only, or Glass is asleep. Some USB cables carry no data lines. |
+| `device is unauthorized` | Accept the USB debugging prompt on the Glass display. |
+| `more than one device attached` | Another Android device is plugged in. Unplug it — the script refuses to guess. |
+| Everything lands in `unfiled/` | Filenames do not match the expected pattern and mtimes are unreadable. Check `adb shell ls -l /sdcard/DCIM/Camera`. |
+| `verified and filed, but could not delete` | The local copy is safe; only the device-side removal failed. Usually a permissions issue on `/sdcard`. |
 
 ## Tests
 
@@ -1439,7 +1553,23 @@ from parsing Android's `ls -l`. Photos are named `IMG_YYYYMMDD_HHMMSS.jpg`.
 bash tests/run.sh
 ```
 
-Tests use a stub `adb` and need no device attached.
+The suite runs against a stub `adb` and needs no device attached. The stub
+reproduces this device's quirks deliberately: `md5` as the only hash tool, no
+`stat`, and Android's `ls -l` column layout.
+
+Most of the suite exists to pin down the deletion gate — that a hash mismatch, a
+failed pull, and a failed move each leave the device file **intact**.
+
+> **If you add tests:** call `gp_scenario_new` as a plain statement, never as
+> `s="$(gp_scenario_new)"`. Command substitution runs it in a subshell, which
+> discards the `PATH` change that installs the stub — pointing the tests at your
+> real Glass, where they would delete real photos. `gp_scenario_new` hard-exits if
+> `adb` does not resolve into the stub directory; leave that guard alone.
+
+## Scope
+
+Does not transcode, rewrite EXIF, generate thumbnails, run on a schedule, or upload
+anywhere. It moves files off the device and files them by date.
 ````
 
 - [ ] **Step 4: Run test to verify it passes**

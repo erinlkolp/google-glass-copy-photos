@@ -402,8 +402,15 @@ gp_run() {
     fi
 
     GP_STAGING="$(mktemp -d)"
-    # shellcheck disable=SC2064  # expand GP_STAGING now, not at trap time
-    trap "rm -rf '$GP_STAGING'" EXIT INT TERM
+    trap 'rm -rf "$GP_STAGING"' EXIT
+    # INT/TERM get their own handler that also exits. A bare `trap ... EXIT
+    # INT TERM` with no `exit` inside it only cleans up and returns control to
+    # whatever line was interrupted — the loop below then CONTINUES with
+    # staging gone, so every remaining file fails at gate 1, and the same trap
+    # fires again at EXIT. Ctrl-C is supposed to stop the run, not just delete
+    # its scratch directory and keep going.
+    trap 'rm -rf "$GP_STAGING"; exit 130' INT
+    trap 'rm -rf "$GP_STAGING"; exit 143' TERM
 
     local names name failed=0 pulled=0 skipped=0
     names="$(adb shell ls "$(gp_shq "$GP_CAMERA_DIR")" 2>/dev/null | tr -d '\r' || true)"

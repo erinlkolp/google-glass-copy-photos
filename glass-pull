@@ -444,6 +444,16 @@ gp_run() {
     local names name failed=0 pulled=0 skipped=0
     names="$(adb shell ls "$(gp_shq "$GP_CAMERA_DIR")" 2>/dev/null | tr -d '\r' || true)"
 
+    # An empty enumeration is otherwise indistinguishable from success: the
+    # loop below just never runs, and the summary line prints
+    # "0 pulled, 0 already had, 0 failed" -- identical to what a run over a
+    # directory containing only non-media would print. Call out the
+    # genuinely-empty case explicitly so it reads as its own outcome, not as
+    # "0 of everything" with no further explanation.
+    if [[ -z "$names" ]]; then
+        gp_info "camera directory is empty; nothing to pull"
+    fi
+
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue
         gp_is_media "$name" || continue

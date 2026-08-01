@@ -81,7 +81,10 @@ gp_scenario_add_photo() {
 }
 
 # True if the stub was asked to remove this remote basename.
+# No trailing `$` anchor: gp_shq wraps every device-side path in single
+# quotes, so the logged argv now ends in a literal `'` after the name, not
+# the name itself.
 gp_stub_deleted() {
     local dir="$1" name="$2"
-    grep -q "^shell rm .*/$name\$" "$dir/log"
+    grep -q "^shell rm .*/$name" "$dir/log"
 }

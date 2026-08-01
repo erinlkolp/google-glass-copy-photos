@@ -30,6 +30,19 @@ case "${1:-}" in
         ;;
     shell)
         shift
+        # Real adb concatenates every argument after `shell` into ONE string
+        # and the DEVICE's shell re-parses it — local quoting/argv boundaries
+        # never survive that trip. Reproduce the round trip here: rejoin argv
+        # with spaces the way adb does, then re-split it with a real shell
+        # parse. Without this the stub would just validate local argv
+        # boundaries (which gp_shq has nothing to do with) and a missing
+        # gp_shq call would go undetected. `set -f` brackets the re-split so
+        # a stray `*` in test data can't glob against the real filesystem;
+        # it does not affect quote/word-boundary handling.
+        cmd="$*"
+        set -f
+        eval "set -- $cmd"
+        set +f
         case "${1:-}" in
             command)   # command -v <tool>
                 shift 2
@@ -117,6 +130,14 @@ case "${1:-}" in
     exec-out)
         shift
         [[ -f "$stub/no_execout" ]] && exit 1
+        # adb exec-out also hands its command line to the device shell to
+        # execute — only the output channel differs from `adb shell` (no
+        # CRLF mangling, so it's safe for binary data). Same re-parse
+        # emulation as the `shell` branch above applies here too.
+        cmd="$*"
+        set -f
+        eval "set -- $cmd"
+        set +f
         [[ "${1:-}" == cat ]] || exit 127
         shift
         cat "$(devpath "$1")"

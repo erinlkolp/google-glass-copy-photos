@@ -14,6 +14,17 @@ listed() {  # listed <scenario-file> <name>
     [[ -f "$stub/$1" ]] && grep -Fxq -- "$2" "$stub/$1"
 }
 
+# True if $stub/devices lists at least one device, any state. Real adb
+# refuses locally (no remote round trip at all) when nothing is attached, and
+# that refusal DOES propagate reliably — unlike a remote command's own exit
+# status, this is adb's own local decision, never mangled by the device.
+# FIX 5's disconnect_after_rm scenario uses this: it empties $stub/devices
+# right after an `rm`, so the very next shell/exec-out call fails exactly as
+# it would with the cable pulled.
+device_present() {
+    tail -n +2 "$stub/devices" 2>/dev/null | grep -q '[^[:space:]]'
+}
+
 # Android toolbox `ls -l`: perms owner group size DATE TIME name.
 # Note the absence of a link-count column, unlike GNU ls.
 emit_long() {
@@ -30,6 +41,10 @@ case "${1:-}" in
         ;;
     shell)
         shift
+        if ! device_present; then
+            printf 'error: no devices/emulators found\n' >&2
+            exit 1
+        fi
         # Real adb concatenates every argument after `shell` into ONE string
         # and the DEVICE's shell re-parses it — local quoting/argv boundaries
         # never survive that trip. Reproduce the round trip here: rejoin argv
@@ -84,7 +99,13 @@ case "${1:-}" in
                 ;;
             rm)
                 shift
+                name="$(basename "$1")"
                 rm -f "$(devpath "$1")"
+                if listed disconnect_after_rm "$name"; then
+                    # Simulate the device dropping off USB the instant after
+                    # this delete: the very next adb call of any kind fails.
+                    printf 'List of devices attached\n' > "$stub/devices"
+                fi
                 ;;
             stat)
                 # The real device has no stat; scenarios opt in by removing no_stat.
@@ -129,6 +150,10 @@ case "${1:-}" in
         ;;
     exec-out)
         shift
+        if ! device_present; then
+            printf 'error: no devices/emulators found\n' >&2
+            exit 1
+        fi
         [[ -f "$stub/no_execout" ]] && exit 1
         # adb exec-out also hands its command line to the device shell to
         # execute — only the output channel differs from `adb shell` (no

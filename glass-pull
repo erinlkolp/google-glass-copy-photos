@@ -119,6 +119,17 @@ gp_preflight() {
     esac
 }
 
+# True if `adb devices` reports at least one attached device, regardless of
+# its state. gp_preflight already gated entry to gp_run on a single healthy
+# device, so this is not a second preflight check -- it exists purely to
+# distinguish, after a delete, "confirmed gone" from "could not tell" (see
+# the deletion-confirmation comment in gp_process_file).
+gp_device_present() {
+    local lines
+    lines="$(adb devices 2>/dev/null | tr -d '\r' | tail -n +2 | grep -v '^[[:space:]]*$' || true)"
+    [[ -n "$lines" ]]
+}
+
 GP_STAT_MODE="ls"
 
 # Nothing about an unofficial AOSP 5.1.1 userland is guaranteed, so the camera
@@ -383,8 +394,18 @@ gp_process_file() {
         adb shell rm "$(gp_shq "$remote")" >/dev/null 2>&1
         # adb shell does not propagate exit codes, so `|| gp_warn` would never
         # fire. Confirm the deletion by looking for the file instead.
+        #
+        # gp_remote_stat returning nonzero is ambiguous by itself: it means
+        # EITHER "confirmed gone" (the good case) OR "could not reach the
+        # device to check" (e.g. it dropped off USB between the rm and this
+        # stat). Those must not be conflated. If the device disconnected, the
+        # file is silently indexed as fully processed and the copy on it
+        # (which is very likely still there) is skipped forever with no
+        # warning. Check device presence to tell the two apart.
         if gp_remote_stat "$remote" >/dev/null 2>&1; then
             gp_warn "verified and filed, but could not delete from device: $name"
+        elif ! gp_device_present; then
+            gp_warn "verified and filed, but the device vanished before deletion could be confirmed: $name"
         fi
     fi
     gp_info "$name -> $dest"

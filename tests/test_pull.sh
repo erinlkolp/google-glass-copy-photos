@@ -162,4 +162,31 @@ gp_stub_deleted "$s3" "IMG_20260801_101010.jpg"; assert_nonzero $? "unverifiable
 assert_exists "$s3/fs$cam/IMG_20260801_101010.jpg" "unverifiable file survives on device"
 rm -rf "$s3"
 
+# --- FIX 5: device vanishing right after delete must not look like success ---
+# gp_remote_stat returning nonzero is ambiguous on its own: "confirmed gone"
+# (good) and "could not reach the device to check" (bad -- the copy is very
+# likely still there) look identical. Before this fix, only the first case
+# warned; the second was silently treated as a clean delete, and the file was
+# indexed as fully processed while the device copy survived, skipped forever
+# by every future run. The disconnect_after_rm fixture makes the stub's
+# devices list go empty the instant after `rm`, exactly like a dropped cable.
+gp_scenario_new >/dev/null
+s6="$GP_STUB_DIR"
+GLASS_PULL_STATE="$s6/state"
+GP_DEST_ROOT="$s6/dest"
+GP_DELETE=1
+gp_scenario_add_photo "$s6" "IMG_20260804_100000.jpg" "vanishing act"
+printf 'IMG_20260804_100000.jpg\n' > "$s6/disconnect_after_rm"
+gp_run >/dev/null 2>"$s6/err" || true
+
+assert_eq "1" "$(grep -c 'device vanished before deletion could be confirmed.*IMG_20260804_100000' "$s6/err")" \
+    "an unreachable-after-delete device gets its own distinct warning"
+assert_eq "0" "$(grep -c 'could not delete from device.*IMG_20260804_100000' "$s6/err")" \
+    "the unreachable case is NOT reported as the still-there case"
+assert_exists "$GP_DEST_ROOT/2026/2026-08-04/IMG_20260804_100000.jpg" \
+    "the file is safely filed regardless of whether the delete could be confirmed"
+gp_index_has "IMG_20260804_100000.jpg"; assert_ok $? \
+    "the file is still indexed -- verification succeeded even though confirmation could not"
+rm -rf "$s6"
+
 gp_test_summary

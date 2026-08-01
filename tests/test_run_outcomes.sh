@@ -116,4 +116,38 @@ assert_eq "1" "$(grep -c '^glass-pull: 0 pulled, 0 already had, 1 failed$' "$s4/
     "counters are exact: 0 pulled, 0 already had, 1 failed"
 rm -rf "$s4"
 
+# --- regression: adb consuming stdin must not truncate the run ---
+# `adb` reads and consumes its stdin on every invocation (real adb always
+# does; tests/stub/adb now drains stdin near the top for exactly this
+# reason). gp_run's loop used to be fed via `done <<< "$names"`, a
+# here-string attached to the loop's stdin. The FIRST adb call inside the
+# loop body (gp_process_file -> gp_remote_stat) would then read and discard
+# every remaining filename off that here-string, so the loop silently
+# stopped after one iteration while still printing a clean success summary.
+# On real hardware this processed 1 of 9 photos and reported
+# "1 pulled, 0 already had, 0 failed", exit 0. Five files here (more than
+# one, so a truncation-after-first-iteration bug is unambiguous) prove the
+# loop gets through all of them, not just the first.
+gp_scenario_new >/dev/null
+s8="$GP_STUB_DIR"
+GLASS_PULL_STATE="$s8/state"
+GP_DEST_ROOT="$s8/dest"
+GP_DELETE=0
+gp_scenario_add_photo "$s8" "IMG_20260731_180001.jpg" "one"
+gp_scenario_add_photo "$s8" "IMG_20260731_180002.jpg" "two"
+gp_scenario_add_photo "$s8" "IMG_20260731_180003.jpg" "three"
+gp_scenario_add_photo "$s8" "IMG_20260731_180004.jpg" "four"
+gp_scenario_add_photo "$s8" "IMG_20260731_180005.jpg" "five"
+gp_run >/dev/null 2>"$s8/err"
+rc=$?
+assert_eq "0" "$rc" "a multi-file run with adb consuming stdin still returns 0"
+assert_eq "1" "$(grep -c '^glass-pull: 5 pulled, 0 already had, 0 failed$' "$s8/err")" \
+    "all five files are processed, not just the first (stdin-consumption regression)"
+assert_exists "$GP_DEST_ROOT/2026/2026-07-31/IMG_20260731_180001.jpg" "file 1 of 5 reached its destination"
+assert_exists "$GP_DEST_ROOT/2026/2026-07-31/IMG_20260731_180002.jpg" "file 2 of 5 reached its destination"
+assert_exists "$GP_DEST_ROOT/2026/2026-07-31/IMG_20260731_180003.jpg" "file 3 of 5 reached its destination"
+assert_exists "$GP_DEST_ROOT/2026/2026-07-31/IMG_20260731_180004.jpg" "file 4 of 5 reached its destination"
+assert_exists "$GP_DEST_ROOT/2026/2026-07-31/IMG_20260731_180005.jpg" "file 5 of 5 reached its destination"
+rm -rf "$s8"
+
 gp_test_summary

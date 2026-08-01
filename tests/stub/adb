@@ -5,6 +5,23 @@ set -uo pipefail
 stub="${GP_STUB_DIR:?GP_STUB_DIR is not set}"
 printf '%s\n' "$*" >> "$stub/log"
 
+# Real adb reads and consumes its stdin on EVERY invocation, including plain
+# `adb shell ls ...` calls that have nothing to do with stdin. That is exactly
+# what bit glass-pull on hardware: gp_run's `while read ... done <<< "$names"`
+# fed the remaining filenames to the loop over stdin, and the first `adb`
+# call inside the loop body (gp_process_file -> gp_remote_stat) read and
+# discarded the rest of the here-string, silently truncating a 9-photo run to
+# one file while still reporting success. A bash stub does not read stdin
+# unless told to, so without this drain the stub is strictly more forgiving
+# than the hardware and this whole class of bug is invisible to the suite.
+#
+# Guarded on -t 0 so this cannot hang: an interactive terminal never sends
+# EOF, so draining it here would block forever waiting for input nobody is
+# going to type. Every non-terminal stdin -- a pipe, a here-string, or
+# /dev/null -- has a real EOF (immediately, for /dev/null) and draining it
+# reproduces real adb's behavior faithfully.
+[[ -t 0 ]] || cat >/dev/null 2>&1
+
 fsroot="$stub/fs"
 devpath() { printf '%s%s\n' "$fsroot" "$1"; }
 

@@ -110,7 +110,7 @@ gp_die()  { printf 'glass-pull: error: %s\n' "$1" >&2; return 1; }
 # message so a stuck run is diagnosable without rerunning adb by hand.
 gp_preflight() {
     local lines count state
-    lines="$(adb devices 2>/dev/null | tr -d '\r' | tail -n +2 | grep -v '^[[:space:]]*$' || true)"
+    lines="$(adb devices </dev/null 2>/dev/null | tr -d '\r' | tail -n +2 | grep -v '^[[:space:]]*$' || true)"
 
     if [[ -z "$lines" ]]; then
         gp_die "no device attached. Plug in Glass over USB and check the cable carries data."
@@ -143,7 +143,7 @@ gp_preflight() {
 # the deletion-confirmation comment in gp_process_file).
 gp_device_present() {
     local lines
-    lines="$(adb devices 2>/dev/null | tr -d '\r' | tail -n +2 | grep -v '^[[:space:]]*$' || true)"
+    lines="$(adb devices </dev/null 2>/dev/null | tr -d '\r' | tail -n +2 | grep -v '^[[:space:]]*$' || true)"
     [[ -n "$lines" ]]
 }
 
@@ -165,7 +165,7 @@ gp_probe_camera_dir() {
         # match against the candidate is an unambiguous test. Plain `ls` cannot
         # be used: an existing-but-empty directory and a missing one both
         # produce no stdout.
-        out="$(adb shell ls -d "$(gp_shq "$candidate")" 2>&1 | tr -d '\r' | head -1 || true)"
+        out="$(adb shell ls -d "$(gp_shq "$candidate")" </dev/null 2>&1 | tr -d '\r' | head -1 || true)"
         if [[ "$out" == "$candidate" ]]; then
             printf '%s\n' "$candidate"
             return 0
@@ -186,7 +186,7 @@ gp_probe_hash_tool() {
     local tool out
     for tool in sha1sum md5sum md5 "busybox sha1sum" "busybox md5sum" "toybox sha1sum" "toybox md5sum"; do
         # shellcheck disable=SC2086  # $tool may be two words
-        out="$(adb shell $tool /system/build.prop 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+        out="$(adb shell $tool /system/build.prop </dev/null 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
         if [[ "$out" =~ ^[0-9a-fA-F]{32,}$ ]]; then
             printf '%s\n' "$tool"
             return 0
@@ -206,7 +206,7 @@ gp_local_hash_cmd() {
 # by whether the output looks like a number rather than by return status.
 gp_probe_stat_mode() {
     local out
-    out="$(adb shell stat -c %s /system/build.prop 2>/dev/null | tr -d '\r' | tr -dc '0-9' || true)"
+    out="$(adb shell stat -c %s /system/build.prop </dev/null 2>/dev/null | tr -d '\r' | tr -dc '0-9' || true)"
     if [[ -n "$out" ]]; then
         GP_STAT_MODE=stat
     else
@@ -225,7 +225,7 @@ gp_remote_stat() {
         # local argv boundaries any more than it preserves local quoting
         # (see gp_shq above), so an unquoted "%s %Y" would arrive as two
         # words and break the stat invocation, not just an injection risk.
-        line="$(adb shell stat -c "$(gp_shq '%s %Y')" "$(gp_shq "$remote")" 2>/dev/null | tr -d '\r' || true)"
+        line="$(adb shell stat -c "$(gp_shq '%s %Y')" "$(gp_shq "$remote")" </dev/null 2>/dev/null | tr -d '\r' || true)"
         size="$(awk '{print $1}' <<< "$line")"
         epoch="$(awk '{print $2}' <<< "$line")"
         if [[ "$epoch" =~ ^[0-9]+$ ]]; then
@@ -235,7 +235,7 @@ gp_remote_stat() {
         # -rw-rw-r-- root sdcard_rw  645953 2026-07-31 01:36 IMG_20260731_013601.jpg
         #  1          2    3         4      5          6     7
         # No link-count column, unlike GNU ls.
-        line="$(adb shell ls -l "$(gp_shq "$remote")" 2>/dev/null | tr -d '\r' \
+        line="$(adb shell ls -l "$(gp_shq "$remote")" </dev/null 2>/dev/null | tr -d '\r' \
                 | grep -v '^total' | grep -v 'No such file' | head -1 || true)"
         size="$(awk '{print $4}' <<< "$line")"
         date="$(awk '{print $5}' <<< "$line")"
@@ -300,14 +300,14 @@ gp_remote_hash() {
 
     if [[ -n "$GP_HASH_TOOL" ]]; then
         # shellcheck disable=SC2086  # GP_HASH_TOOL may be "busybox md5sum"
-        out="$(adb shell $GP_HASH_TOOL "$(gp_shq "$remote")" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+        out="$(adb shell $GP_HASH_TOOL "$(gp_shq "$remote")" </dev/null 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
         if gp_hash_is_valid "$out" "$empty_hash"; then
             printf '%s\n' "$out"
             return 0
         fi
     fi
 
-    out="$(adb exec-out cat "$(gp_shq "$remote")" 2>/dev/null | "$GP_LOCAL_HASH" 2>/dev/null | awk '{print $1}' || true)"
+    out="$(adb exec-out cat "$(gp_shq "$remote")" </dev/null 2>/dev/null | "$GP_LOCAL_HASH" 2>/dev/null | awk '{print $1}' || true)"
     if gp_hash_is_valid "$out" "$empty_hash"; then
         printf '%s\n' "$out"
         return 0
@@ -349,7 +349,7 @@ gp_process_file() {
     rdate="$(cut -f2 <<< "$rstat")"
 
     # Gate 1: pull
-    if ! adb pull "$remote" "$staged" >/dev/null 2>&1; then
+    if ! adb pull "$remote" "$staged" </dev/null >/dev/null 2>&1; then
         gp_warn "pull failed, leaving on device: $name"
         rm -f "$staged"
         return 1
@@ -408,7 +408,7 @@ gp_process_file() {
     # if the size could not be corroborated, since the hash alone cannot
     # distinguish a complete read from a truncation that hit both channels.
     if [[ "$GP_DELETE" -eq 1 && "$GP_SIZE_UNVERIFIED" -eq 0 ]]; then
-        adb shell rm "$(gp_shq "$remote")" >/dev/null 2>&1
+        adb shell rm "$(gp_shq "$remote")" </dev/null >/dev/null 2>&1
         # adb shell does not propagate exit codes, so `|| gp_warn` would never
         # fire. Confirm the deletion by looking for the file instead.
         #
@@ -451,7 +451,7 @@ gp_run() {
     trap 'rm -rf "$GP_STAGING"; exit 143' TERM
 
     local names name failed=0 pulled=0 skipped=0 rc=0
-    names="$(adb shell ls "$(gp_shq "$GP_CAMERA_DIR")" 2>/dev/null | tr -d '\r')" || rc=$?
+    names="$(adb shell ls "$(gp_shq "$GP_CAMERA_DIR")" </dev/null 2>/dev/null | tr -d '\r')" || rc=$?
 
     # A nonzero rc here means the LISTING FAILED -- it says nothing about
     # what is actually on the device. adb does not propagate a remote
@@ -485,7 +485,16 @@ gp_run() {
         gp_info "camera directory is empty; nothing to pull"
     fi
 
-    while IFS= read -r name; do
+    # Read on fd 3, not stdin: adb reads and consumes its stdin (real adb
+    # does; the test stub is made to as well, see tests/stub/adb), and
+    # gp_process_file calls adb several times per iteration. Feeding this
+    # loop via a here-string on stdin means the FIRST adb call inside the
+    # loop body swallows every remaining filename off the here-string,
+    # silently truncating the run to one file after "1 pulled" success.
+    # Keeping the loop's input off fd 0 entirely makes it immune to that
+    # regardless of what any command inside the loop does with its own
+    # stdin.
+    while IFS= read -r name <&3; do
         [[ -n "$name" ]] || continue
         gp_is_media "$name" || continue
         if gp_index_has "$name"; then
@@ -503,7 +512,7 @@ gp_run() {
         else
             failed=$((failed + 1))
         fi
-    done <<< "$names"
+    done 3<<< "$names"
 
     gp_info "$pulled pulled, $skipped already had, $failed failed"
 

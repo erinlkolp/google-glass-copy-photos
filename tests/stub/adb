@@ -33,7 +33,9 @@ case "${1:-}" in
         case "${1:-}" in
             command)   # command -v <tool>
                 shift 2
-                [[ "$hashtool" != none && "${1:-}" == "${hashtool%% *}" ]] || exit 1
+                # adb shell does not propagate exit codes on the real device
+                # (see the `ls` note below), so this branch must not either.
+                [[ "$hashtool" != none && "${1:-}" == "${hashtool%% *}" ]] || exit 0
                 printf '/system/bin/%s\n' "$1"
                 ;;
             ls)
@@ -73,15 +75,24 @@ case "${1:-}" in
                 ;;
             stat)
                 # The real device has no stat; scenarios opt in by removing no_stat.
+                # exit 0 even here: adb shell does not propagate exit codes on
+                # the real device, so a "command not found" is just as silent
+                # on exit status as everything else in this dispatch. Callers
+                # must decide by output shape (see gp_probe_stat_mode).
                 [[ -f "$stub/no_stat" ]] && {
-                    printf '/system/bin/sh: stat: not found\n' >&2; exit 127; }
+                    printf '/system/bin/sh: stat: not found\n' >&2; exit 0; }
                 shift
                 fmt=""
                 if [[ "${1:-}" == -c ]]; then shift; fmt="$1"; shift; fi
                 stat -c "$fmt" "$(devpath "$1")"
                 ;;
             sha1sum|md5sum|md5|busybox|toybox)
-                [[ "$hashtool" == none ]] && exit 127
+                # exit 0 throughout this branch, including the refusals below:
+                # adb shell does not propagate exit codes on the real device,
+                # so a hash tool that does not exist here must fail the same
+                # way it would on hardware — silently, by producing no usable
+                # output, not by a nonzero exit the caller can trust.
+                [[ "$hashtool" == none ]] && exit 0
                 if [[ -f "$stub/hash_garbage" ]]; then
                     # Emulates Glass's legacy adb shell protocol multiplexing
                     # device-side stderr onto local stdout: the caller's
@@ -96,11 +107,11 @@ case "${1:-}" in
                     invocation="$invocation $tool"
                 fi
                 # Refuse anything that is not EXACTLY the configured invocation.
-                [[ "$invocation" == "$hashtool" ]] || exit 127
+                [[ "$invocation" == "$hashtool" ]] || exit 0
                 [[ "$tool" == md5 ]] && tool=md5sum
                 "$tool" "$(devpath "$1")" | awk '{print $1}'
                 ;;
-            *) exit 127 ;;
+            *) exit 0 ;;
         esac
         ;;
     exec-out)

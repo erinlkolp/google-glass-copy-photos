@@ -77,6 +77,25 @@ case "${1:-}" in
                     shift
                 done
                 d="$(devpath "$1")"
+                # enum_fail: a distinct scenario marker from disconnect_after_rm
+                # above. It emulates an adb CLIENT-side failure -- not a
+                # device-side one. Every other branch in this dispatch exits 0
+                # on purpose, because a real remote command's exit status does
+                # not propagate over this device's adb shell protocol. This is
+                # different: adb's OWN local refusal (e.g. "device not found"
+                # when the cable drops) never goes over the wire at all, so it
+                # DOES propagate reliably, with a message on stderr and a
+                # genuine nonzero exit -- exactly what gp_run's enumeration
+                # call must be able to observe and distinguish from "directory
+                # exists and is empty". Scoped to the plain, unflagged `ls
+                # <dir>` form (dashd=0, long=0) because that is the only shape
+                # gp_run's own enumeration uses; `ls -d` (camera-dir probing)
+                # and `ls -l` (stat fallback) are left alone so this marker
+                # tests exactly one call site.
+                if [[ -f "$stub/enum_fail" && "$dashd" -eq 0 && "$long" -eq 0 ]]; then
+                    printf 'error: device '"'"'GLASS0001'"'"' not found\n' >&2
+                    exit 1
+                fi
                 # NOTE the `exit 0`: adb shell does not propagate exit codes on
                 # the real device, so neither may the stub. A stub that returns
                 # nonzero here would let exit-status-based probes pass in tests

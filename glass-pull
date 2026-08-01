@@ -450,8 +450,30 @@ gp_run() {
     trap 'rm -rf "$GP_STAGING"; exit 130' INT
     trap 'rm -rf "$GP_STAGING"; exit 143' TERM
 
-    local names name failed=0 pulled=0 skipped=0
-    names="$(adb shell ls "$(gp_shq "$GP_CAMERA_DIR")" 2>/dev/null | tr -d '\r' || true)"
+    local names name failed=0 pulled=0 skipped=0 rc=0
+    names="$(adb shell ls "$(gp_shq "$GP_CAMERA_DIR")" 2>/dev/null | tr -d '\r')" || rc=$?
+
+    # A nonzero rc here means the LISTING FAILED -- it says nothing about
+    # what is actually on the device. adb does not propagate a remote
+    # command's own exit status on this device (see the `ls -d` note in
+    # gp_probe_camera_dir), but it DOES propagate its own local refusals
+    # reliably -- e.g. "device not found" when the cable drops between
+    # preflight and this call -- because those never go over the wire to the
+    # device at all. Capture that rc explicitly (`|| rc=$?`, not `|| true`)
+    # so a failed enumeration cannot be silently reinterpreted as an empty
+    # one: the owner's workflow is --dry-run, then --no-delete, then the real
+    # run, and if --dry-run confidently reports "camera directory is empty"
+    # after a listing that actually failed, the natural conclusion is that
+    # the photos are already safe elsewhere -- they are not. A failed
+    # enumeration must be reported as failed, with the device's contents left
+    # explicitly unknown, and must not print a counters line implying a
+    # completed run.
+    if [[ "$rc" -ne 0 ]]; then
+        gp_warn "could not list the camera directory (adb exited $rc); the device's contents are UNKNOWN, not confirmed empty"
+        rm -rf "$GP_STAGING"
+        GP_STAGING=""
+        return 1
+    fi
 
     # An empty enumeration is otherwise indistinguishable from success: the
     # loop below just never runs, and the summary line prints

@@ -9,6 +9,42 @@ source "$(dirname "$0")/helpers.sh"
 source "$(dirname "$0")/scenario.sh"
 GLASS_PULL_SOURCE_ONLY=1 source "$(dirname "$0")/../glass-pull"
 
+# --- a FAILED enumeration must be reported as failed, never as "empty" ---
+# Reproduces a device dropping off USB between preflight and the camera-dir
+# `ls`. The stub's enum_fail marker makes exactly that one call fail the way
+# real adb does locally (message on stderr, genuine nonzero exit) -- distinct
+# from every other stub branch, which exits 0 to match the device's own
+# non-propagation of remote exit codes. Two photos exist on the "device" to
+# make the point concrete: a false "empty" claim here would be a false
+# positive over real, unpulled files, not just an ambiguous no-op.
+#
+# gp_run captures this rc via a pipeline (`adb ... | tr -d '\r'`), and a
+# pipeline's exit status only reflects a non-last command's failure under
+# pipefail. Every real invocation runs under gp_main's `set -euo pipefail`,
+# but no sourced test does by default (see the same note in test_index.sh),
+# so it must be turned on explicitly here or this rc is silently masked by
+# tr's own rc 0 and the bug this test exists to catch cannot reproduce.
+set -o pipefail
+gp_scenario_new >/dev/null
+s0="$GP_STUB_DIR"
+GLASS_PULL_STATE="$s0/state"
+GP_DEST_ROOT="$s0/dest"
+gp_scenario_add_photo "$s0" "IMG_20260731_170000.jpg" "one"
+gp_scenario_add_photo "$s0" "IMG_20260731_170001.jpg" "two"
+: > "$s0/enum_fail"
+gp_run >/dev/null 2>"$s0/err"
+rc=$?
+assert_nonzero "$rc" "a failed enumeration makes gp_run return nonzero"
+assert_eq "0" "$(grep -c 'camera directory is empty' "$s0/err")" \
+    "a failed enumeration does NOT print the empty-directory message"
+assert_eq "1" "$(grep -c 'could not list the camera directory' "$s0/err")" \
+    "a failed enumeration prints a clear listing-failed error"
+assert_eq "1" "$(grep -c 'UNKNOWN' "$s0/err")" \
+    "the error states the device contents are unknown, not confirmed empty"
+assert_eq "0" "$(grep -c 'pulled.*already had.*failed' "$s0/err")" \
+    "no counters summary is printed -- it would imply a completed run"
+rm -rf "$s0"
+
 # --- a genuinely empty camera directory gets its own message ---
 gp_scenario_new >/dev/null
 s="$GP_STUB_DIR"

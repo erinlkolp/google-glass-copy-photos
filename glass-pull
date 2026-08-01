@@ -80,12 +80,21 @@ gp_index_has() {
     grep -Fxq -- "$name" < <(cut -f1 "$idx")
 }
 
+# Never fails the caller: by the time this runs, gate 4 has already moved the
+# file into its final destination, so the photo is safe on disk regardless of
+# whether this write succeeds. A read-only state dir must not strand the file
+# on the device (that would be a worse outcome than a missing audit-trail
+# row), so failure here is reported and swallowed, never propagated.
 gp_index_add() {
     local name="$1" size="$2" hash="$3" path="$4" idx
     idx="$(gp_index_path)"
-    mkdir -p "$(dirname "$idx")"
-    printf '%s\t%s\t%s\t%s\t%s\n' \
-        "$name" "$size" "$hash" "$path" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$idx"
+    mkdir -p "$(dirname "$idx")" 2>/dev/null || true
+    if ! printf '%s\t%s\t%s\t%s\t%s\n' \
+        "$name" "$size" "$hash" "$path" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$idx" 2>/dev/null
+    then
+        gp_warn "could not record $name in the index ($idx unwritable?); the file is safe on disk but will be re-pulled and re-indexed on the next run"
+    fi
+    return 0
 }
 
 # Quote a path for the DEVICE's shell. Local quoting does not survive the trip:

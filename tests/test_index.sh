@@ -75,4 +75,33 @@ gp_index_has "TARGET.jpg"; assert_ok $? "a name near the start of a >64KB index 
 gp_index_has "filler-6000-abcdefghijklmnopqrstuvwxyz.jpg"; assert_ok $? "a name at the end of a >64KB index is found"
 gp_index_has "not-there-at-all.jpg"; assert_nonzero $? "a genuinely absent name is still correctly reported absent"
 
+# --- FIX 8: a read-only state dir must warn cleanly, not leak a raw error ---
+# Before this fix, `printf ... >> "$idx"` against a read-only directory raised
+# an unguarded bash error ("glass-pull: line N: ...: Permission denied") that
+# leaked straight to the user, and (since gp_index_add's own failure was never
+# checked at its call site either) would have killed the whole run under
+# set -e if it ever ran there directly. The photo is already safely on disk
+# by the time gp_index_add runs, so this must degrade to a warning, never a
+# hard failure, and never block the device-side delete that follows it.
+if [[ "$(id -u)" -ne 0 ]]; then
+    ro_state="$(mktemp -d)"
+    chmod 500 "$ro_state"
+    GLASS_PULL_STATE="$ro_state/nested"; export GLASS_PULL_STATE
+
+    gp_index_add "readonly.jpg" 42 "deadbeef" "/dest/readonly.jpg" 2>/dev/null
+    out_rc=$?
+    assert_eq "0" "$out_rc" "gp_index_add returns 0 even when the state dir is unwritable"
+
+    err_text="$(gp_index_add "readonly.jpg" 42 "deadbeef" "/dest/readonly.jpg" 2>&1 >/dev/null)"
+    assert_eq "1" "$(printf '%s\n' "$err_text" | grep -c 'glass-pull: warning:.*could not record')" \
+        "a proper gp_warn is emitted, not a raw bash error"
+    assert_eq "0" "$(printf '%s\n' "$err_text" | grep -ci 'permission denied')" \
+        "the raw bash 'Permission denied' text does not leak to the user"
+
+    chmod 700 "$ro_state"
+    rm -rf "$ro_state"
+else
+    assert_ok 1 "FIX 8 read-only-state-dir test is unprovable as root — re-run the suite as a normal user"
+fi
+
 gp_test_summary

@@ -189,4 +189,34 @@ gp_index_has "IMG_20260804_100000.jpg"; assert_ok $? \
     "the file is still indexed -- verification succeeded even though confirmation could not"
 rm -rf "$s6"
 
+# --- FIX 8: an unwritable index must not strand the file on the device ---
+# The photo is already safely on disk and verified by the time gp_index_add
+# runs (gate 4 already moved it into place). A read-only state dir failing
+# that write must degrade to a warning and let deletion proceed -- the
+# alternative (blocking the delete, or dying under set -e) would be worse:
+# either a duplicate re-pull forever, or a script that kills itself over
+# nothing more than a missing audit-trail row.
+if [[ "$(id -u)" -ne 0 ]]; then
+    gp_scenario_new >/dev/null
+    s7="$GP_STUB_DIR"
+    ro_state7="$(mktemp -d)"
+    chmod 500 "$ro_state7"
+    GLASS_PULL_STATE="$ro_state7/nested/state"
+    GP_DEST_ROOT="$s7/dest"
+    GP_DELETE=1
+    gp_scenario_add_photo "$s7" "IMG_20260805_090000.jpg" "index write will fail"
+    gp_run >/dev/null 2>"$s7/err" || true
+
+    assert_eq "1" "$(grep -c 'could not record IMG_20260805_090000.jpg in the index' "$s7/err")" \
+        "an unwritable index produces the FIX 8 warning"
+    assert_exists "$GP_DEST_ROOT/2026/2026-08-05/IMG_20260805_090000.jpg" \
+        "the file is still filed even though the index write failed"
+    gp_stub_deleted "$s7" "IMG_20260805_090000.jpg"; assert_ok $? \
+        "deletion still proceeds despite the index write failure -- it is not blocked"
+    chmod 700 "$ro_state7"
+    rm -rf "$ro_state7" "$s7"
+else
+    assert_ok 1 "FIX 8 integration test is unprovable as root — re-run the suite as a normal user"
+fi
+
 gp_test_summary

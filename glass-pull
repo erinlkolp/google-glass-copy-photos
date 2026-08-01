@@ -132,7 +132,7 @@ gp_probe_camera_dir() {
         # match against the candidate is an unambiguous test. Plain `ls` cannot
         # be used: an existing-but-empty directory and a missing one both
         # produce no stdout.
-        out="$(adb shell ls -d "$candidate" 2>&1 | tr -d '\r' | head -1)"
+        out="$(adb shell ls -d "$candidate" 2>&1 | tr -d '\r' | head -1 || true)"
         if [[ "$out" == "$candidate" ]]; then
             printf '%s\n' "$candidate"
             return 0
@@ -153,7 +153,7 @@ gp_probe_hash_tool() {
     local tool out
     for tool in sha1sum md5sum md5 "busybox sha1sum" "busybox md5sum" "toybox sha1sum" "toybox md5sum"; do
         # shellcheck disable=SC2086  # $tool may be two words
-        out="$(adb shell $tool /system/build.prop 2>/dev/null | tr -d '\r' | awk '{print $1}')"
+        out="$(adb shell $tool /system/build.prop 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
         if [[ "$out" =~ ^[0-9a-fA-F]{32,}$ ]]; then
             printf '%s\n' "$tool"
             return 0
@@ -173,7 +173,7 @@ gp_local_hash_cmd() {
 # by whether the output looks like a number rather than by return status.
 gp_probe_stat_mode() {
     local out
-    out="$(adb shell stat -c %s /system/build.prop 2>/dev/null | tr -d '\r' | tr -dc '0-9')"
+    out="$(adb shell stat -c %s /system/build.prop 2>/dev/null | tr -d '\r' | tr -dc '0-9' || true)"
     if [[ -n "$out" ]]; then
         GP_STAT_MODE=stat
     else
@@ -187,7 +187,7 @@ gp_remote_stat() {
     local remote="$1" size="" date="" line epoch
 
     if [[ "$GP_STAT_MODE" == stat ]]; then
-        line="$(adb shell stat -c '%s %Y' "$remote" 2>/dev/null | tr -d '\r')"
+        line="$(adb shell stat -c '%s %Y' "$remote" 2>/dev/null | tr -d '\r' || true)"
         size="$(awk '{print $1}' <<< "$line")"
         epoch="$(awk '{print $2}' <<< "$line")"
         if [[ "$epoch" =~ ^[0-9]+$ ]]; then
@@ -198,7 +198,7 @@ gp_remote_stat() {
         #  1          2    3         4      5          6     7
         # No link-count column, unlike GNU ls.
         line="$(adb shell ls -l "$remote" 2>/dev/null | tr -d '\r' \
-                | grep -v '^total' | grep -v 'No such file' | head -1)"
+                | grep -v '^total' | grep -v 'No such file' | head -1 || true)"
         size="$(awk '{print $4}' <<< "$line")"
         date="$(awk '{print $5}' <<< "$line")"
     fi
@@ -218,7 +218,7 @@ gp_hash_setup() {
 }
 
 gp_local_hash() {
-    "$GP_LOCAL_HASH" "$1" | awk '{print $1}'
+    "$GP_LOCAL_HASH" "$1" | awk '{print $1}' || true
 }
 
 # Prefers the device-side hasher (md5 on this device). Falls back to re-reading
@@ -258,18 +258,18 @@ gp_hash_is_valid() {
 # trade — refusing to delete something we cannot distinguish from a failed read.
 gp_remote_hash() {
     local remote="$1" out empty_hash
-    empty_hash="$(printf '' | "$GP_LOCAL_HASH" | awk '{print $1}')"
+    empty_hash="$(printf '' | "$GP_LOCAL_HASH" | awk '{print $1}' || true)"
 
     if [[ -n "$GP_HASH_TOOL" ]]; then
         # shellcheck disable=SC2086  # GP_HASH_TOOL may be "busybox md5sum"
-        out="$(adb shell $GP_HASH_TOOL "$remote" 2>/dev/null | tr -d '\r' | awk '{print $1}')"
+        out="$(adb shell $GP_HASH_TOOL "$remote" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
         if gp_hash_is_valid "$out" "$empty_hash"; then
             printf '%s\n' "$out"
             return 0
         fi
     fi
 
-    out="$(adb exec-out cat "$remote" 2>/dev/null | "$GP_LOCAL_HASH" 2>/dev/null | awk '{print $1}')"
+    out="$(adb exec-out cat "$remote" 2>/dev/null | "$GP_LOCAL_HASH" 2>/dev/null | awk '{print $1}' || true)"
     if gp_hash_is_valid "$out" "$empty_hash"; then
         printf '%s\n' "$out"
         return 0
@@ -396,7 +396,7 @@ gp_run() {
     trap "rm -rf '$GP_STAGING'" EXIT INT TERM
 
     local names name failed=0 pulled=0 skipped=0
-    names="$(adb shell ls "$GP_CAMERA_DIR" 2>/dev/null | tr -d '\r')"
+    names="$(adb shell ls "$GP_CAMERA_DIR" 2>/dev/null | tr -d '\r' || true)"
 
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue

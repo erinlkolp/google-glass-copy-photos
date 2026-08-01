@@ -69,7 +69,15 @@ gp_index_has() {
     local name="$1" idx
     idx="$(gp_index_path)"
     [[ -f "$idx" ]] || return 1
-    cut -f1 "$idx" | grep -Fxq -- "$name"
+    # NOT `cut -f1 "$idx" | grep -Fxq -- "$name"`: grep -q exits as soon as it
+    # finds a match, so on a large enough index `cut` is still writing when
+    # grep closes its end of the pipe, `cut` takes SIGPIPE (rc 141), and
+    # pipefail makes the whole pipeline report 141 regardless of whether the
+    # name was actually present -- a false "not indexed" on a file that IS
+    # indexed. Process substitution avoids the pipe entirely: `cut` writes to
+    # a fifo `grep` is reading, but there is no pipeline whose exit status
+    # pipefail aggregates, so `cut` exiting early plays no part in grep's rc.
+    grep -Fxq -- "$name" < <(cut -f1 "$idx")
 }
 
 gp_index_add() {

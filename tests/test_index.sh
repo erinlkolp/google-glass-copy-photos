@@ -41,4 +41,38 @@ gp_index_add "c.jpg" 5678 "beef" "/dest/c.jpg"
 assert_exists "$(gp_index_path)" "index file created in non-existent state dir"
 assert_eq "c.jpg" "$(cut -f1 "$(gp_index_path)")" "row written to index in new state dir"
 
+# --- FIX 6: gp_index_has must not false-negative via SIGPIPE ---
+# `cut -f1 "$idx" | grep -Fxq -- "$name"` looks right but isn't: grep -q
+# exits the instant it finds a match, so on an index large enough that cut
+# is still writing when grep closes its end of the pipe, cut takes SIGPIPE
+# (rc 141) and `pipefail` reports that 141 for the whole pipeline -- a false
+# "not indexed" for a name that IS present, whenever it happens to be found
+# before cut has finished producing the rest of the file. Needs enough data
+# to exceed the ~64KB pipe buffer; a small index never triggers it.
+# Fresh state dir, own cleanup (added to, not replacing, the trap above --
+# traps are shell-global, and a bare `trap ... EXIT` here would silently drop
+# the earlier cleanup of $GLASS_PULL_STATE_ORIGINAL and $tmp_nested).
+big_state="$(mktemp -d)"
+trap 'rm -rf "$GLASS_PULL_STATE_ORIGINAL" "$tmp_nested" "$big_state"' EXIT
+GLASS_PULL_STATE="$big_state"; export GLASS_PULL_STATE
+
+gp_index_add "TARGET.jpg" 1 "hash0" "/dest/TARGET.jpg"
+for i in $(seq 1 6000); do
+    gp_index_add "filler-$i-abcdefghijklmnopqrstuvwxyz.jpg" "$i" "deadbeef$i" "/dest/unfiled/filler-$i.jpg"
+done
+idx_size="$(stat -c %s "$(gp_index_path)")"
+if [[ "$idx_size" -le 65536 ]]; then
+    assert_ok 1 "fixture index exceeds the 64KB pipe buffer (got $idx_size bytes) -- widen it if this fails"
+fi
+
+# pipefail is what actually turns cut's SIGPIPE into a false "not indexed":
+# every real invocation runs under gp_main's `set -euo pipefail`, but no
+# sourced test does by default, so this must be turned on explicitly here or
+# the bug this section exists to catch cannot reproduce at all.
+set -o pipefail
+
+gp_index_has "TARGET.jpg"; assert_ok $? "a name near the start of a >64KB index is still found"
+gp_index_has "filler-6000-abcdefghijklmnopqrstuvwxyz.jpg"; assert_ok $? "a name at the end of a >64KB index is found"
+gp_index_has "not-there-at-all.jpg"; assert_nonzero $? "a genuinely absent name is still correctly reported absent"
+
 gp_test_summary

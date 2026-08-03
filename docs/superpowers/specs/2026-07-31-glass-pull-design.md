@@ -77,8 +77,10 @@ error message. No guessing which device is the Glass.
 
 Resolves what must not be assumed on an unofficial AOSP 5.1.1 build:
 
-- **Camera directory.** `/sdcard/DCIM/Camera` is the expected location; the script
-  confirms it exists and falls back to searching `/sdcard/DCIM` before giving up.
+- **Camera directory.** Tries a fixed, ordered list of three candidates —
+  `/sdcard/DCIM/Camera`, `/sdcard/DCIM/100ANDRO`, `/storage/emulated/0/DCIM/Camera`
+  — confirming each with `ls -d` before falling through to the next. This is not a
+  search of `/sdcard/DCIM`; a camera directory under any other name is not found.
 - **Hash tool.** Tries `sha1sum`, `md5sum`, `md5`, then `busybox`/`toybox` variants.
 - **Size and mtime.** Tries `stat -c`, falling back to parsing `ls -l`.
 
@@ -95,6 +97,7 @@ Probed directly rather than assumed. These drive several decisions below:
 | `md5` output | `<hash>  <path>` — same shape as `md5sum` |
 | `stat` | **absent.** `/system/bin/sh: stat: not found` |
 | `ls -l` | `-rw-rw-r-- root sdcard_rw  645953 2026-07-31 01:36 IMG_20260731_013601.jpg` |
+| `ls -d` | **not yet confirmed on hardware.** The camera-directory probe depends on it echoing the path back verbatim on a hit and printing "No such file or directory" on a miss, matching the test stub's assumed shape — this has not been independently verified against the real device the way `ls -l` and `md5` output were |
 | Free space | 12.5G of 12.7G on `/sdcard` |
 
 Three consequences:
@@ -138,8 +141,9 @@ Date resolution, in order:
 2. the device file's mtime, read from `ls -l`
 3. `unfiled/` — never a guessed date
 
-A local name collision where the hash differs gets a numeric suffix. Existing files are
-never overwritten.
+Any local name collision gets a numeric suffix, unconditionally — the destination path
+is never hash-compared against the incoming file, only checked for existence. Existing
+files are never overwritten.
 
 ### Index
 

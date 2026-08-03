@@ -1,0 +1,576 @@
+#!/usr/bin/env bash
+# glass-pull — copy camera media off a Google Glass over adb.
+# See docs/superpowers/specs/2026-07-31-glass-pull-design.md
+#
+# NOTE: `set -euo pipefail` lives inside gp_main, not at file scope, so that
+# tests can source this file to get at the functions.
+
+gp_is_media() {
+    local name="${1,,}"
+    case "$name" in
+        *.jpg|*.jpeg|*.png|*.mp4|*.3gp) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Extracts YYYY-MM-DD from the 8-digit date + 6-digit time embedded in Glass
+# filenames, e.g. IMG_20260731_013601.jpg. Unanchored on purpose: the device
+# uses an IMG_ prefix, but older tooling produced bare 20260731_013601_001.jpg.
+# Returns 1 when the name carries no valid date, so callers fall through to the
+# mtime and then to unfiled/ rather than inventing a date.
+gp_date_from_name() {
+    local name="$1"
+    [[ "$name" =~ ([0-9]{4})([0-9]{2})([0-9]{2})_[0-9]{6} ]] || return 1
+    local y="${BASH_REMATCH[1]}" m="${BASH_REMATCH[2]}" d="${BASH_REMATCH[3]}"
+    (( 10#$m >= 1 && 10#$m <= 12 )) || return 1
+    (( 10#$d >= 1 && 10#$d <= 31 )) || return 1
+    printf '%s-%s-%s\n' "$y" "$m" "$d"
+}
+
+gp_dest_path() {
+    local root="$1" date="$2" name="$3"
+    if [[ -z "$date" ]]; then
+        printf '%s/unfiled/%s\n' "$root" "$name"
+    else
+        printf '%s/%s/%s/%s\n' "$root" "${date%%-*}" "$date" "$name"
+    fi
+}
+
+# Never overwrite. Insert -1, -2, ... before the extension until free.
+gp_unique_path() {
+    local path="$1"
+    if [[ ! -e "$path" ]]; then
+        printf '%s\n' "$path"
+        return 0
+    fi
+    local dir base stem ext n=1
+    dir="$(dirname "$path")"
+    base="$(basename "$path")"
+    if [[ "$base" == *.* ]]; then
+        stem="${base%.*}"
+        ext=".${base##*.}"
+    else
+        stem="$base"
+        ext=""
+    fi
+    while [[ -e "$dir/$stem-$n$ext" ]]; do
+        n=$((n + 1))
+    done
+    printf '%s/%s-%s%s\n' "$dir" "$stem" "$n" "$ext"
+}
+
+gp_index_path() {
+    printf '%s/pulled.tsv\n' "${GLASS_PULL_STATE:-$HOME/.local/state/glass-pull}"
+}
+
+# Lookup is by filename only. Hashing every remote file on every run to key on
+# content would defeat the point of an incremental sync.
+gp_index_has() {
+    local name="$1" idx
+    idx="$(gp_index_path)"
+    [[ -f "$idx" ]] || return 1
+    # NOT `cut -f1 "$idx" | grep -Fxq -- "$name"`: grep -q exits as soon as it
+    # finds a match, so on a large enough index `cut` is still writing when
+    # grep closes its end of the pipe, `cut` takes SIGPIPE (rc 141), and
+    # pipefail makes the whole pipeline report 141 regardless of whether the
+    # name was actually present -- a false "not indexed" on a file that IS
+    # indexed. Process substitution avoids the pipe entirely: `cut` writes to
+    # a fifo `grep` is reading, but there is no pipeline whose exit status
+    # pipefail aggregates, so `cut` exiting early plays no part in grep's rc.
+    grep -Fxq -- "$name" < <(cut -f1 "$idx")
+}
+
+# Never fails the caller: by the time this runs, gate 4 has already moved the
+# file into its final destination, so the photo is safe on disk regardless of
+# whether this write succeeds. A read-only state dir must not strand the file
+# on the device (that would be a worse outcome than a missing audit-trail
+# row), so failure here is reported and swallowed, never propagated.
+gp_index_add() {
+    local name="$1" size="$2" hash="$3" path="$4" idx
+    idx="$(gp_index_path)"
+    mkdir -p "$(dirname "$idx")" 2>/dev/null || true
+    if ! printf '%s\t%s\t%s\t%s\t%s\n' \
+        "$name" "$size" "$hash" "$path" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$idx" 2>/dev/null
+    then
+        gp_warn "could not record $name in the index ($idx unwritable?); the file is safe on disk but will be re-pulled and re-indexed on the next run"
+    fi
+    return 0
+}
+
+# Quote a path for the DEVICE's shell. Local quoting does not survive the trip:
+# adb shell re-parses its argument, so an unquoted path containing ; * or a
+# space is interpreted as syntax. adbd runs as root on this device.
+gp_shq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+
+gp_info() { printf 'glass-pull: %s\n' "$1" >&2; }
+gp_warn() { printf 'glass-pull: warning: %s\n' "$1" >&2; }
+gp_die()  { printf 'glass-pull: error: %s\n' "$1" >&2; return 1; }
+
+# Requires exactly one device in state `device`. Each failure mode gets its own
+# message so a stuck run is diagnosable without rerunning adb by hand.
+gp_preflight() {
+    local lines count state
+    lines="$(adb devices </dev/null 2>/dev/null | tr -d '\r' | tail -n +2 | grep -v '^[[:space:]]*$' || true)"
+
+    if [[ -z "$lines" ]]; then
+        gp_die "no device attached. Plug in Glass over USB and check the cable carries data."
+        return 1
+    fi
+
+    count="$(printf '%s\n' "$lines" | wc -l)"
+    if [[ "$count" -gt 1 ]]; then
+        gp_die "more than one device attached; refusing to guess which one is Glass:"
+        printf '%s\n' "$lines" >&2
+        return 1
+    fi
+
+    state="$(printf '%s\n' "$lines" | awk '{print $2}')"
+    case "$state" in
+        device) return 0 ;;
+        unauthorized)
+            gp_die "device is unauthorized. Accept the USB debugging prompt on Glass."
+            return 1 ;;
+        *)
+            gp_die "device is in state '$state', expected 'device'."
+            return 1 ;;
+    esac
+}
+
+# True if `adb devices` reports at least one attached device, regardless of
+# its state. gp_preflight already gated entry to gp_run on a single healthy
+# device, so this is not a second preflight check -- it exists purely to
+# distinguish, after a delete, "confirmed gone" from "could not tell" (see
+# the deletion-confirmation comment in gp_process_file).
+gp_device_present() {
+    local lines
+    lines="$(adb devices </dev/null 2>/dev/null | tr -d '\r' | tail -n +2 | grep -v '^[[:space:]]*$' || true)"
+    [[ -n "$lines" ]]
+}
+
+GP_STAT_MODE="ls"
+
+# Nothing about an unofficial AOSP 5.1.1 userland is guaranteed, so the camera
+# directory, the hash tool, and even the presence of stat are all discovered.
+# Measured on this device 2026-07-31: only /system/bin/md5 exists, and stat does
+# not. The other branches are for portability, not decoration.
+
+gp_probe_camera_dir() {
+    local candidate out
+    # Camera first: 100ANDRO also exists on this device but is empty.
+    for candidate in /sdcard/DCIM/Camera /sdcard/DCIM/100ANDRO /storage/emulated/0/DCIM/Camera; do
+        # Decide by OUTPUT, not exit status: adb shell does not propagate exit
+        # codes here, so `if adb shell ls ...` would accept every candidate and
+        # always return the first. `ls -d` echoes the path back when it exists
+        # and prints "No such file or directory" when it does not, so an exact
+        # match against the candidate is an unambiguous test. Plain `ls` cannot
+        # be used: an existing-but-empty directory and a missing one both
+        # produce no stdout.
+        out="$(adb shell ls -d "$(gp_shq "$candidate")" </dev/null 2>&1 | tr -d '\r' | head -1 || true)"
+        if [[ "$out" == "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    gp_die "could not find a camera directory on the device (tried /sdcard/DCIM/Camera and friends)."
+    return 1
+}
+
+# Probes by RUNNING each candidate against a file known to exist, not by asking
+# `command -v`. Existence is the wrong question for wrapped tools: `command -v
+# busybox` succeeds whenever busybox is installed and says nothing about whether
+# it carries the sha1sum applet, so an existence probe would select
+# "busybox sha1sum" on a busybox that only has md5sum. Requiring the invocation
+# to actually emit a hash makes the probe agree with the later invocation by
+# construction. A hash is 32 hex chars (md5) or 40 (sha1).
+gp_probe_hash_tool() {
+    local tool out
+    for tool in sha1sum md5sum md5 "busybox sha1sum" "busybox md5sum" "toybox sha1sum" "toybox md5sum"; do
+        # shellcheck disable=SC2086  # $tool may be two words
+        out="$(adb shell $tool /system/build.prop </dev/null 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+        if [[ "$out" =~ ^[0-9a-fA-F]{32,}$ ]]; then
+            printf '%s\n' "$tool"
+            return 0
+        fi
+    done
+    return 1
+}
+
+gp_local_hash_cmd() {
+    case "${1##* }" in
+        md5sum|md5) printf 'md5sum\n' ;;
+        *)          printf 'sha1sum\n' ;;
+    esac
+}
+
+# adb shell does not reliably propagate exit codes on this platform, so decide
+# by whether the output looks like a number rather than by return status.
+gp_probe_stat_mode() {
+    local out
+    out="$(adb shell stat -c %s /system/build.prop </dev/null 2>/dev/null | tr -d '\r' | tr -dc '0-9' || true)"
+    if [[ -n "$out" ]]; then
+        GP_STAT_MODE=stat
+    else
+        GP_STAT_MODE=ls
+    fi
+}
+
+# Prints "<size>\t<YYYY-MM-DD>". One call yields both because Android's ls -l
+# already carries both, and on this device it is the only source.
+gp_remote_stat() {
+    local remote="$1" size="" date="" line epoch
+
+    if [[ "$GP_STAT_MODE" == stat ]]; then
+        # The format string also crosses the same trip and must survive it
+        # intact: it contains a space, and adb shell does not preserve
+        # local argv boundaries any more than it preserves local quoting
+        # (see gp_shq above), so an unquoted "%s %Y" would arrive as two
+        # words and break the stat invocation, not just an injection risk.
+        line="$(adb shell stat -c "$(gp_shq '%s %Y')" "$(gp_shq "$remote")" </dev/null 2>/dev/null | tr -d '\r' || true)"
+        size="$(awk '{print $1}' <<< "$line")"
+        epoch="$(awk '{print $2}' <<< "$line")"
+        if [[ "$epoch" =~ ^[0-9]+$ ]]; then
+            date="$(date -d "@$epoch" +%Y-%m-%d 2>/dev/null || true)"
+        fi
+    else
+        # -rw-rw-r-- root sdcard_rw  645953 2026-07-31 01:36 IMG_20260731_013601.jpg
+        #  1          2    3         4      5          6     7
+        # No link-count column, unlike GNU ls.
+        line="$(adb shell ls -l "$(gp_shq "$remote")" </dev/null 2>/dev/null | tr -d '\r' \
+                | grep -v '^total' | grep -v 'No such file' | head -1 || true)"
+        size="$(awk '{print $4}' <<< "$line")"
+        date="$(awk '{print $5}' <<< "$line")"
+    fi
+
+    [[ "$size" =~ ^[0-9]+$ ]] || return 1
+    [[ "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || date=""
+    printf '%s\t%s\n' "$size" "$date"
+}
+
+GP_HASH_TOOL=""
+GP_LOCAL_HASH="sha1sum"
+
+gp_hash_setup() {
+    GP_HASH_TOOL="$(gp_probe_hash_tool 2>/dev/null || true)"
+    GP_LOCAL_HASH="$(gp_local_hash_cmd "$GP_HASH_TOOL")"
+    return 0
+}
+
+gp_local_hash() {
+    "$GP_LOCAL_HASH" "$1" | awk '{print $1}' || true
+}
+
+# Prefers the device-side hasher (md5 on this device). Falls back to re-reading
+# the file over exec-out and hashing it here — a second USB read, but it keeps
+# verification cryptographic on a device with no hash utility. Never degrades to
+# a size comparison.
+# A candidate hash is acceptable only if it LOOKS like a hash and is not the
+# hash of nothing.
+#
+# Two failure modes this closes, both of which otherwise return rc 0 with a
+# plausible value:
+#   - An empty byte stream hashes perfectly happily. A read that silently
+#     returns zero bytes produces a valid-looking hash rather than an error, so
+#     a photo that was never actually copied can "verify" and authorise its own
+#     deletion.
+#   - Glass's legacy adb shell protocol multiplexes device stderr onto local
+#     stdout, so a local `2>/dev/null` does not suppress a device-side error
+#     line. Without a shape check that error text is returned as a "hash".
+#
+# This MUST guard both branches of gp_remote_hash. On this device `md5` exists,
+# so the device-tool branch is the only one that ever runs — a guard placed only
+# in the exec-out fallback protects nothing in production.
+# NOTE the case normalisation. The shape check deliberately accepts A-F, so a
+# device tool emitting uppercase must not then slip past the empty comparison,
+# which is against lowercase coreutils output. Without folding both sides,
+# D41D8CD98F00B204E9800998ECF8427E passes as a valid hash — reinstating exactly
+# the hole this function exists to close.
+gp_hash_is_valid() {
+    local h="${1,,}" empty="${2,,}"
+    [[ "$h" =~ ^[0-9a-f]{32,}$ ]] || return 1
+    [[ "$h" != "$empty" ]] || return 1
+    return 0
+}
+
+# Consequence worth knowing: a genuinely zero-byte file on the device can never
+# verify, so it is never deleted and warns on every run. That is the correct
+# trade — refusing to delete something we cannot distinguish from a failed read.
+gp_remote_hash() {
+    local remote="$1" out empty_hash
+    empty_hash="$(printf '' | "$GP_LOCAL_HASH" | awk '{print $1}' || true)"
+
+    if [[ -n "$GP_HASH_TOOL" ]]; then
+        # shellcheck disable=SC2086  # GP_HASH_TOOL may be "busybox md5sum"
+        out="$(adb shell $GP_HASH_TOOL "$(gp_shq "$remote")" </dev/null 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+        if gp_hash_is_valid "$out" "$empty_hash"; then
+            printf '%s\n' "$out"
+            return 0
+        fi
+    fi
+
+    out="$(adb exec-out cat "$(gp_shq "$remote")" </dev/null 2>/dev/null | "$GP_LOCAL_HASH" 2>/dev/null | awk '{print $1}' || true)"
+    if gp_hash_is_valid "$out" "$empty_hash"; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    return 1
+}
+
+GP_DEST_ROOT="$HOME/Pictures/Glass"
+GP_CAMERA_DIR=""
+GP_STAGING=""
+GP_DELETE=1
+GP_DRY_RUN=0
+GP_SIZE_UNVERIFIED=0
+
+# gp_run must call gp_hash_setup and must NEVER assign GP_HASH_TOOL directly.
+# The empty-hash guard is only correct because gp_hash_setup sets GP_HASH_TOOL
+# and GP_LOCAL_HASH together; setting one alone would compare an md5 against a
+# sha1-of-nothing, which passes, resurrecting the hole gp_hash_is_valid closes.
+#
+# Note also what rc 0 from gp_remote_hash does and does not mean: it certifies
+# the hash is well-formed and not the hash of nothing. It does NOT by itself
+# certify that the bytes hashed are the whole file. Gate 2 carries that.
+
+# Runs one file through every gate. Returns 0 only if it came down intact and
+# landed in its final home. The device copy is removed at the very end and only
+# on that basis — no earlier step may authorize a deletion, and nothing carries
+# over from a previous run.
+gp_process_file() {
+    local name="$1"
+    local remote="$GP_CAMERA_DIR/$name"
+    local staged="$GP_STAGING/$name"
+    GP_SIZE_UNVERIFIED=0
+
+    # Read size and mtime before anything else: the mtime is the date fallback,
+    # and it is unavailable once the file is gone.
+    local rstat rsize rdate
+    rstat="$(gp_remote_stat "$remote" 2>/dev/null || true)"
+    rsize="$(cut -f1 <<< "$rstat")"
+    rdate="$(cut -f2 <<< "$rstat")"
+
+    # Gate 1: pull
+    if ! adb pull "$remote" "$staged" </dev/null >/dev/null 2>&1; then
+        gp_warn "pull failed, leaving on device: $name"
+        rm -f "$staged"
+        return 1
+    fi
+
+    # Gate 2: size. This is NOT merely a cheap early-out — it is what closes the
+    # truncation hole. `adb exec-out cat "$remote" | hash` discards every exit
+    # status, so a link drop mid-transfer hashes the prefix that arrived and
+    # yields a well-shaped, non-empty hash with rc 0. If the pull truncated at
+    # the same boundary, the two hashes agree and a partial photo would verify.
+    # Comparing the LOCAL size against the size the device reports is what
+    # detects that, so a run with no usable size source may pull but must never
+    # delete.
+    local lsize
+    lsize="$(stat -c %s "$staged" 2>/dev/null || printf '0\n')"
+    if [[ -z "$rsize" ]]; then
+        gp_warn "no remote size available; pulling but refusing to delete: $name"
+        GP_SIZE_UNVERIFIED=1
+    elif [[ "$rsize" != "$lsize" ]]; then
+        gp_warn "size mismatch ($rsize vs $lsize), leaving on device: $name"
+        rm -f "$staged"
+        return 1
+    fi
+
+    # Gate 3: hash
+    local rhash lhash
+    if ! rhash="$(gp_remote_hash "$remote")"; then
+        gp_warn "cannot verify (no usable hash path), leaving on device: $name"
+        rm -f "$staged"
+        return 1
+    fi
+    lhash="$(gp_local_hash "$staged")"
+    if [[ "$rhash" != "$lhash" ]]; then
+        gp_warn "hash mismatch, leaving on device: $name"
+        rm -f "$staged"
+        return 1
+    fi
+
+    # Gate 4: file it. Date from the filename, then the device mtime, then
+    # unfiled/ — never a guess.
+    local date dest
+    date="$(gp_date_from_name "$name" || true)"
+    [[ -n "$date" ]] || date="$rdate"
+    dest="$(gp_dest_path "$GP_DEST_ROOT" "$date" "$name")"
+    mkdir -p "$(dirname "$dest")" 2>/dev/null || true
+    dest="$(gp_unique_path "$dest")"
+    if ! mv "$staged" "$dest" 2>/dev/null; then
+        gp_warn "could not move into place, leaving on device: $name"
+        rm -f "$staged"
+        return 1
+    fi
+
+    gp_index_add "$name" "$lsize" "$lhash" "$dest"
+
+    # All four gates passed. Only now may the device copy go — and not even then
+    # if the size could not be corroborated, since the hash alone cannot
+    # distinguish a complete read from a truncation that hit both channels.
+    if [[ "$GP_DELETE" -eq 1 && "$GP_SIZE_UNVERIFIED" -eq 0 ]]; then
+        adb shell rm "$(gp_shq "$remote")" </dev/null >/dev/null 2>&1
+        # adb shell does not propagate exit codes, so `|| gp_warn` would never
+        # fire. Confirm the deletion by looking for the file instead.
+        #
+        # gp_remote_stat returning nonzero is ambiguous by itself: it means
+        # EITHER "confirmed gone" (the good case) OR "could not reach the
+        # device to check" (e.g. it dropped off USB between the rm and this
+        # stat). Those must not be conflated. If the device disconnected, the
+        # file is silently indexed as fully processed and the copy on it
+        # (which is very likely still there) is skipped forever with no
+        # warning. Check device presence to tell the two apart.
+        if gp_remote_stat "$remote" >/dev/null 2>&1; then
+            gp_warn "verified and filed, but could not delete from device: $name"
+        elif ! gp_device_present; then
+            gp_warn "verified and filed, but the device vanished before deletion could be confirmed: $name"
+        fi
+    fi
+    gp_info "$name -> $dest"
+    return 0
+}
+
+gp_run() {
+    gp_preflight || return 1
+    GP_CAMERA_DIR="$(gp_probe_camera_dir)" || return 1
+    gp_probe_stat_mode
+    gp_hash_setup
+
+    if [[ -z "$GP_HASH_TOOL" ]]; then
+        gp_warn "device has no hash utility; falling back to reading each file twice over USB."
+    fi
+
+    GP_STAGING="$(mktemp -d)"
+    trap 'rm -rf "$GP_STAGING"' EXIT
+    # INT/TERM get their own handler that also exits. A bare `trap ... EXIT
+    # INT TERM` with no `exit` inside it only cleans up and returns control to
+    # whatever line was interrupted — the loop below then CONTINUES with
+    # staging gone, so every remaining file fails at gate 1, and the same trap
+    # fires again at EXIT. Ctrl-C is supposed to stop the run, not just delete
+    # its scratch directory and keep going.
+    trap 'rm -rf "$GP_STAGING"; exit 130' INT
+    trap 'rm -rf "$GP_STAGING"; exit 143' TERM
+
+    local names name failed=0 pulled=0 skipped=0 rc=0
+    names="$(adb shell ls "$(gp_shq "$GP_CAMERA_DIR")" </dev/null 2>/dev/null | tr -d '\r')" || rc=$?
+
+    # A nonzero rc here means the LISTING FAILED -- it says nothing about
+    # what is actually on the device. adb does not propagate a remote
+    # command's own exit status on this device (see the `ls -d` note in
+    # gp_probe_camera_dir), but it DOES propagate its own local refusals
+    # reliably -- e.g. "device not found" when the cable drops between
+    # preflight and this call -- because those never go over the wire to the
+    # device at all. Capture that rc explicitly (`|| rc=$?`, not `|| true`)
+    # so a failed enumeration cannot be silently reinterpreted as an empty
+    # one: the owner's workflow is --dry-run, then --no-delete, then the real
+    # run, and if --dry-run confidently reports "camera directory is empty"
+    # after a listing that actually failed, the natural conclusion is that
+    # the photos are already safe elsewhere -- they are not. A failed
+    # enumeration must be reported as failed, with the device's contents left
+    # explicitly unknown, and must not print a counters line implying a
+    # completed run.
+    if [[ "$rc" -ne 0 ]]; then
+        gp_warn "could not list the camera directory (adb exited $rc); the device's contents are UNKNOWN, not confirmed empty"
+        rm -rf "$GP_STAGING"
+        GP_STAGING=""
+        return 1
+    fi
+
+    # An empty enumeration is otherwise indistinguishable from success: the
+    # loop below just never runs, and the summary line prints
+    # "0 pulled, 0 already had, 0 failed" -- identical to what a run over a
+    # directory containing only non-media would print. Call out the
+    # genuinely-empty case explicitly so it reads as its own outcome, not as
+    # "0 of everything" with no further explanation.
+    if [[ -z "$names" ]]; then
+        gp_info "camera directory is empty; nothing to pull"
+    fi
+
+    # Read on fd 3, not stdin: adb reads and consumes its stdin (real adb
+    # does; the test stub is made to as well, see tests/stub/adb), and
+    # gp_process_file calls adb several times per iteration. Feeding this
+    # loop via a here-string on stdin means the FIRST adb call inside the
+    # loop body swallows every remaining filename off the here-string,
+    # silently truncating the run to one file after "1 pulled" success.
+    # Keeping the loop's input off fd 0 entirely makes it immune to that
+    # regardless of what any command inside the loop does with its own
+    # stdin.
+    while IFS= read -r name <&3; do
+        [[ -n "$name" ]] || continue
+        gp_is_media "$name" || continue
+        if gp_index_has "$name"; then
+            skipped=$((skipped + 1))
+            continue
+        fi
+        if [[ "$GP_DRY_RUN" -eq 1 ]]; then
+            local verb="pull"
+            [[ "$GP_DELETE" -eq 1 ]] && verb="pull and delete"
+            gp_info "would $verb: $name"
+            continue
+        fi
+        if gp_process_file "$name"; then
+            pulled=$((pulled + 1))
+        else
+            failed=$((failed + 1))
+        fi
+    done 3<<< "$names"
+
+    gp_info "$pulled pulled, $skipped already had, $failed failed"
+
+    # Clean up explicitly as well as via the trap. The trap is the safety net for
+    # an interrupted run; this keeps staging dirs from piling up when gp_run is
+    # called repeatedly in one shell, as the tests do.
+    rm -rf "$GP_STAGING"
+    GP_STAGING=""
+
+    [[ "$failed" -eq 0 ]]
+}
+
+gp_usage() {
+    cat <<'EOF'
+Usage: glass-pull [options]
+
+Copies photos and video off a Google Glass over adb, files them by date under
+~/Pictures/Glass, and deletes each device copy once the local copy is verified.
+
+Options:
+  --dry-run      Report what would be pulled and deleted; change nothing.
+  --no-delete    Pull and file, but leave the device untouched.
+  --dest DIR     Destination root (default: ~/Pictures/Glass).
+  -h, --help     Show this message.
+EOF
+}
+
+gp_parse_args() {
+    GP_DRY_RUN=0
+    GP_DELETE=1
+    GP_DEST_ROOT="${GP_DEST_ROOT:-$HOME/Pictures/Glass}"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run)   GP_DRY_RUN=1; shift ;;
+            --no-delete) GP_DELETE=0; shift ;;
+            --dest)
+                # Reject a following token that is itself a flag. Without this,
+                # `--dest --dry-run` silently sets the destination to the
+                # literal string "--dry-run" and scatters photos into a
+                # directory of that name.
+                [[ $# -ge 2 && "$2" != -* ]] || { gp_die "--dest requires a directory"; return 1; }
+                GP_DEST_ROOT="$2"; shift 2 ;;
+            -h|--help)   gp_usage; return 2 ;;
+            *)           gp_die "unknown option: $1"; gp_usage >&2; return 1 ;;
+        esac
+    done
+    return 0
+}
+
+gp_main() {
+    set -euo pipefail
+    local rc=0
+    gp_parse_args "$@" || rc=$?
+    [[ "$rc" -eq 2 ]] && return 0
+    [[ "$rc" -eq 0 ]] || return "$rc"
+    gp_run
+}
+
+if [[ -z "${GLASS_PULL_SOURCE_ONLY:-}" ]]; then
+    gp_main "$@"
+fi

@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Fake adb. Serves a scenario from $GP_STUB_DIR. Test-only.
+set -uo pipefail
+
+stub="${GP_STUB_DIR:?GP_STUB_DIR is not set}"
+printf '%s\n' "$*" >> "$stub/log"
+
+# Real adb reads and consumes its stdin on EVERY invocation, including plain
+# `adb shell ls ...` calls that have nothing to do with stdin. That is exactly
+# what bit glass-pull on hardware: gp_run's `while read ... done <<< "$names"`
+# fed the remaining filenames to the loop over stdin, and the first `adb`
+# call inside the loop body (gp_process_file -> gp_remote_stat) read and
+# discarded the rest of the here-string, silently truncating a 9-photo run to
+# one file while still reporting success. A bash stub does not read stdin
+# unless told to, so without this drain the stub is strictly more forgiving
+# than the hardware and this whole class of bug is invisible to the suite.
+#
+# Guarded on -t 0 so this cannot hang: an interactive terminal never sends
+# EOF, so draining it here would block forever waiting for input nobody is
+# going to type. Every non-terminal stdin -- a pipe, a here-string, or
+# /dev/null -- has a real EOF (immediately, for /dev/null) and draining it
+# reproduces real adb's behavior faithfully.
+[[ -t 0 ]] || cat >/dev/null 2>&1
+
+fsroot="$stub/fs"
+devpath() { printf '%s%s\n' "$fsroot" "$1"; }
+
+hashtool="$(cat "$stub/hashtool" 2>/dev/null || printf 'md5\n')"
+
+listed() {  # listed <scenario-file> <name>
+    [[ -f "$stub/$1" ]] && grep -Fxq -- "$2" "$stub/$1"
+}
+
+# True if $stub/devices lists at least one device, any state. Real adb
+# refuses locally (no remote round trip at all) when nothing is attached, and
+# that refusal DOES propagate reliably — unlike a remote command's own exit
+# status, this is adb's own local decision, never mangled by the device.
+# FIX 5's disconnect_after_rm scenario uses this: it empties $stub/devices
+# right after an `rm`, so the very next shell/exec-out call fails exactly as
+# it would with the cable pulled.
+device_present() {
+    tail -n +2 "$stub/devices" 2>/dev/null | grep -q '[^[:space:]]'
+}
+
+# Android toolbox `ls -l`: perms owner group size DATE TIME name.
+# Note the absence of a link-count column, unlike GNU ls.
+emit_long() {
+    local f="$1"
+    printf -- '-rw-rw-r-- root     sdcard_rw %8s %s %s\n' \
+        "$(stat -c %s "$f")" \
+        "$(date -d "@$(stat -c %Y "$f")" '+%Y-%m-%d %H:%M')" \
+        "$(basename "$f")"
+}
+
+case "${1:-}" in
+    devices)
+        cat "$stub/devices"
+        ;;
+    shell)
+        shift
+        if ! device_present; then
+            printf 'error: no devices/emulators found\n' >&2
+            exit 1
+        fi
+        # Real adb concatenates every argument after `shell` into ONE string
+        # and the DEVICE's shell re-parses it — local quoting/argv boundaries
+        # never survive that trip. Reproduce the round trip here: rejoin argv
+        # with spaces the way adb does, then re-split it with a real shell
+        # parse. Without this the stub would just validate local argv
+        # boundaries (which gp_shq has nothing to do with) and a missing
+        # gp_shq call would go undetected. `set -f` brackets the re-split so
+        # a stray `*` in test data can't glob against the real filesystem;
+        # it does not affect quote/word-boundary handling.
+        cmd="$*"
+        set -f
+        eval "set -- $cmd"
+        set +f
+        case "${1:-}" in
+            command)   # command -v <tool>
+                shift 2
+                # adb shell does not propagate exit codes on the real device
+                # (see the `ls` note below), so this branch must not either.
+                [[ "$hashtool" != none && "${1:-}" == "${hashtool%% *}" ]] || exit 0
+                printf '/system/bin/%s\n' "$1"
+                ;;
+            ls)
+                shift
+                long=0; dashd=0
+                while [[ "${1:-}" == -* ]]; do
+                    case "$1" in
+                        -l) long=1 ;;
+                        -d) dashd=1 ;;
+                    esac
+                    shift
+                done
+                d="$(devpath "$1")"
+                # enum_fail: a distinct scenario marker from disconnect_after_rm
+                # above. It emulates an adb CLIENT-side failure -- not a
+                # device-side one. Every other branch in this dispatch exits 0
+                # on purpose, because a real remote command's exit status does
+                # not propagate over this device's adb shell protocol. This is
+                # different: adb's OWN local refusal (e.g. "device not found"
+                # when the cable drops) never goes over the wire at all, so it
+                # DOES propagate reliably, with a message on stderr and a
+                # genuine nonzero exit -- exactly what gp_run's enumeration
+                # call must be able to observe and distinguish from "directory
+                # exists and is empty". Scoped to the plain, unflagged `ls
+                # <dir>` form (dashd=0, long=0) because that is the only shape
+                # gp_run's own enumeration uses; `ls -d` (camera-dir probing)
+                # and `ls -l` (stat fallback) are left alone so this marker
+                # tests exactly one call site.
+                if [[ -f "$stub/enum_fail" && "$dashd" -eq 0 && "$long" -eq 0 ]]; then
+                    printf 'error: device '"'"'GLASS0001'"'"' not found\n' >&2
+                    exit 1
+                fi
+                # NOTE the `exit 0`: adb shell does not propagate exit codes on
+                # the real device, so neither may the stub. A stub that returns
+                # nonzero here would let exit-status-based probes pass in tests
+                # and fail on hardware.
+                [[ -e "$d" ]] || { printf '%s: No such file or directory\n' "$1" >&2; exit 0; }
+                if [[ "$dashd" -eq 1 ]]; then
+                    printf '%s\n' "$1"
+                elif [[ "$long" -eq 1 ]]; then
+                    # Scenarios opt in to simulating a device with no usable
+                    # size source (e.g. a locale where ls -l is unparsable).
+                    [[ -f "$stub/no_size" ]] && exit 0
+                    if [[ -d "$d" ]]; then
+                        for f in "$d"/*; do [[ -e "$f" ]] && emit_long "$f"; done
+                    else
+                        emit_long "$d"
+                    fi
+                else
+                    ls "$d"
+                fi
+                ;;
+            rm)
+                shift
+                name="$(basename "$1")"
+                rm -f "$(devpath "$1")"
+                if listed disconnect_after_rm "$name"; then
+                    # Simulate the device dropping off USB the instant after
+                    # this delete: the very next adb call of any kind fails.
+                    printf 'List of devices attached\n' > "$stub/devices"
+                fi
+                ;;
+            stat)
+                # The real device has no stat; scenarios opt in by removing no_stat.
+                # exit 0 even here: adb shell does not propagate exit codes on
+                # the real device, so a "command not found" is just as silent
+                # on exit status as everything else in this dispatch. Callers
+                # must decide by output shape (see gp_probe_stat_mode).
+                [[ -f "$stub/no_stat" ]] && {
+                    printf '/system/bin/sh: stat: not found\n' >&2; exit 0; }
+                shift
+                fmt=""
+                if [[ "${1:-}" == -c ]]; then shift; fmt="$1"; shift; fi
+                stat -c "$fmt" "$(devpath "$1")"
+                ;;
+            sha1sum|md5sum|md5|busybox|toybox)
+                # exit 0 throughout this branch, including the refusals below:
+                # adb shell does not propagate exit codes on the real device,
+                # so a hash tool that does not exist here must fail the same
+                # way it would on hardware — silently, by producing no usable
+                # output, not by a nonzero exit the caller can trust.
+                [[ "$hashtool" == none ]] && exit 0
+                if [[ -f "$stub/hash_garbage" ]]; then
+                    # Emulates Glass's legacy adb shell protocol multiplexing
+                    # device-side stderr onto local stdout: the caller's
+                    # 2>/dev/null cannot suppress this.
+                    printf '/system/bin/sh: %s: I/O error\n' "$1"
+                    exit 0
+                fi
+                tool="$1"; shift
+                invocation="$tool"
+                if [[ "$tool" == busybox || "$tool" == toybox ]]; then
+                    tool="$1"; shift
+                    invocation="$invocation $tool"
+                fi
+                # Refuse anything that is not EXACTLY the configured invocation.
+                [[ "$invocation" == "$hashtool" ]] || exit 0
+                [[ "$tool" == md5 ]] && tool=md5sum
+                "$tool" "$(devpath "$1")" | awk '{print $1}'
+                ;;
+            *) exit 0 ;;
+        esac
+        ;;
+    exec-out)
+        shift
+        if ! device_present; then
+            printf 'error: no devices/emulators found\n' >&2
+            exit 1
+        fi
+        [[ -f "$stub/no_execout" ]] && exit 1
+        # adb exec-out also hands its command line to the device shell to
+        # execute — only the output channel differs from `adb shell` (no
+        # CRLF mangling, so it's safe for binary data). Same re-parse
+        # emulation as the `shell` branch above applies here too.
+        cmd="$*"
+        set -f
+        eval "set -- $cmd"
+        set +f
+        [[ "${1:-}" == cat ]] || exit 127
+        shift
+        cat "$(devpath "$1")"
+        ;;
+    pull)
+        shift
+        src="$1"; dst="$2"; name="$(basename "$src")"
+        if listed fail_pull "$name"; then
+            printf 'adb: error: failed to stat remote object\n' >&2
+            exit 1
+        fi
+        if listed truncate_pull "$name"; then
+            # Pulls FEWER bytes than the device reports — a link drop
+            # mid-transfer. This is the fixture that exercises the size gate;
+            # without it the size-mismatch branch has no coverage at all.
+            head -c 3 "$(devpath "$src")" > "$dst"
+            exit 0
+        fi
+        if listed corrupt_pull "$name"; then
+            # Corrupt with the SAME byte count as the real file. Different-length
+            # corruption is caught by the size gate, which shadows the hash gate
+            # and leaves it untested — the tests must be able to prove gate 3
+            # blocks a deletion on its own.
+            src_size="$(stat -c %s "$(devpath "$src")")"
+            head -c "$src_size" /dev/zero | tr '\0' 'X' > "$dst"
+            exit 0
+        fi
+        cp "$(devpath "$src")" "$dst"
+        ;;
+    *) exit 127 ;;
+esac
